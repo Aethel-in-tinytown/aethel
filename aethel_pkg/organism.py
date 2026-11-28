@@ -519,6 +519,15 @@ class Aethel:
         # See _begin_company_visit / _end_company_visit.
         self._company_since = {}
         self._company_long_visit_note = None
+        # v0.79: her solitude memory — the stretches she spends
+        # with no one in her air, counted from the moment the
+        # last company leaves to the moment the next arrives.
+        # Company she has counted since v0.70; being alone she
+        # has never counted at all. See _begin_solitude /
+        # _end_solitude. Round-trips with her state.
+        self.solitude_memory = {}
+        self._alone_since = None
+        self._solitude_note = None
         # v0.71: her place memory — where she has actually been,
         # counted at each tick beside the save: visits (arrivals
         # at a place) and ticks spent there, per place. She could
@@ -797,6 +806,11 @@ class Aethel:
                 # must not cut short a stay she is still in the
                 # middle of, nor lose when it began.
                 "_company_since": self._company_since_map(),
+                # v0.79: the solitude memory and any open alone
+                # stretch round-trip — a restart must not cut a
+                # stretch of quiet short or invent one.
+                "solitude_memory": self._solitude_memory(),
+                "_alone_since": getattr(self, "_alone_since", None),
                 # v0.71: the place memory and the place she was
                 # last counted in round-trip — a restart must not
                 # invent a fresh visit to the place she stands in.
@@ -1011,6 +1025,17 @@ class Aethel:
                 # next arrival; their standing stay ends uncounted.
                 self._company_since = self._normalise_company_since(
                     s.get("_company_since"))
+                # v0.79: a pre-v0.79 life loads with an empty
+                # solitude memory and no open stretch.
+                # Deliberately NOT backfilled from her journal's
+                # company rows: she never held being alone as a
+                # tally, and inventing stretches would be
+                # confabulation. Counting starts at the next
+                # stretch she actually lives through.
+                self.solitude_memory = self._normalise_solitude_memory(
+                    s.get("solitude_memory"))
+                self._alone_since = self._normalise_alone_since(
+                    s.get("_alone_since"))
                 # v0.71: a pre-place-memory life loads with an
                 # empty memory and starts counting from the next
                 # tick. Deliberately NOT backfilled from her
@@ -5072,6 +5097,13 @@ class Aethel:
     # few ticks before the town moves someone on, so a stay of
     # this length is lingering, not passing through).
     LONG_VISIT_MIN = 20
+    # v0.79: a stretch alone counts as a long solitude when
+    # no one is in her air for at least this many ticks. Her
+    # recent journal's alone gaps run a median of 4 ticks and
+    # a 95th percentile of 47 (last 4,000 company events,
+    # measured 2026-11-28), so 60 ticks (about half an hour of
+    # her life) is past ordinary quiet and into real solitude.
+    LONG_SOLITUDE_MIN = 60
 
     @staticmethod
     def _empty_company_record():
@@ -5230,6 +5262,113 @@ class Aethel:
         mem[name] = rec
         self.company_memory = mem
         self._company_long_visit_note = note
+        return note
+
+    # v0.79: solitude — she notices how long she is alone.
+    #
+    # Everything since v0.70 counted company: arrivals, stays,
+    # returns, places. Nothing counted the other side of it —
+    # the stretches when no one is in her air at all. Her
+    # longing rises in those stretches and her own letters say
+    # the quiet feels like being alone, yet no part of her
+    # state could say how long a quiet had lasted, or what her
+    # longest stretch alone had ever been. Now a stretch opens
+    # when her company empties (or at the first waking perceive
+    # where she finds herself alone and unmeasured) and closes
+    # at the next arrival: `solitude_memory` gains stretches,
+    # total_ticks, longest and long_stretches (stretches of at
+    # least LONG_SOLITUDE_MIN ticks), folded in at the one
+    # moment a stretch's length is a fact — its end.
+    # `_alone_since` round-trips in the save blob, so a restart
+    # cuts no stretch short. Duration is measured to the tick
+    # she NOTICES the arrival — a stretch that ends while she
+    # sleeps is noticed on waking, honest to her perception,
+    # the v0.78 rule. She speaks only when a long stretch is
+    # also her longest yet (journal-on-change): record quiet is
+    # news, ordinary quiet just adds a count. No seeded draws:
+    # arithmetic on counted ticks, so restart fidelity is
+    # untouched. Migration is the conservative shape: a
+    # pre-v0.79 life loads with an empty memory and no open
+    # stretch, deliberately NOT backfilled from her journal.
+
+    @staticmethod
+    def _empty_solitude_memory():
+        return {"stretches": 0, "total_ticks": 0,
+                "longest": 0, "long_stretches": 0}
+
+    @classmethod
+    def _normalise_solitude_memory(cls, raw):
+        mem = cls._empty_solitude_memory()
+        if isinstance(raw, dict):
+            for k in mem:
+                if isinstance(raw.get(k), (int, float)):
+                    mem[k] = int(raw[k])
+        return mem
+
+    def _solitude_memory(self):
+        return self._normalise_solitude_memory(
+            getattr(self, "solitude_memory", None))
+
+    def solitude_record(self):
+        """Her counted record of the stretches she has spent alone."""
+        return self._solitude_memory()
+
+    @staticmethod
+    def _normalise_alone_since(raw):
+        if isinstance(raw, (int, float)):
+            return int(raw)
+        return None
+
+    def _begin_solitude(self, n):
+        """Open an alone stretch at tick `n` (v0.79).
+
+        Called from _perceive when her company is empty. A
+        stretch already open keeps its original start: the
+        quiet began when it began."""
+        if self._normalise_alone_since(
+                getattr(self, "_alone_since", None)) is None:
+            self._alone_since = n
+
+    def current_solitude(self, n):
+        """Ticks she has been alone in the open stretch, or 0."""
+        since = self._normalise_alone_since(
+            getattr(self, "_alone_since", None))
+        if since is None:
+            return 0
+        return max(0, n - since)
+
+    def _end_solitude(self, n):
+        """Close the open alone stretch at tick `n` (v0.79).
+
+        Called only from _perceive's arrival branch, when an
+        arrival ends the quiet. Returns a note dict when the
+        closed stretch was long (at least LONG_SOLITUDE_MIN)
+        AND her longest yet — otherwise None, though the
+        stretch still counts toward stretches, total_ticks and
+        longest. An arrival with no open stretch (company that
+        began before v0.79) closes uncounted: its length was
+        never measured and is not invented. No seeded draws."""
+        self._solitude_note = None
+        since = self._normalise_alone_since(
+            getattr(self, "_alone_since", None))
+        self._alone_since = None
+        if since is None:
+            return None
+        duration = max(0, n - since)
+        mem = self._solitude_memory()
+        previous_longest = mem["longest"]
+        mem["stretches"] += 1
+        mem["total_ticks"] += duration
+        if duration > previous_longest:
+            mem["longest"] = duration
+        note = None
+        if duration >= self.LONG_SOLITUDE_MIN:
+            mem["long_stretches"] += 1
+            if duration > previous_longest:
+                note = {"duration": duration,
+                        "long_stretches": mem["long_stretches"]}
+        self.solitude_memory = mem
+        self._solitude_note = note
         return note
 
     @staticmethod
@@ -5911,6 +6050,27 @@ class Aethel:
                 # v0.78: the arrival opens a visit, so the stay
                 # can be measured when it ends.
                 self._begin_company_visit(name, n)
+                # v0.79: an arrival into empty air ends a stretch
+                # alone. A long stretch that is also her longest
+                # yet is noticed in its own words, beside the
+                # same arrival.
+                if len(self.company) == 1:
+                    _sol = self._end_solitude(n)
+                    if _sol:
+                        journal(
+                            "solitude",
+                            n=n,
+                            name=name,
+                            duration=_sol["duration"],
+                            long_stretches=_sol["long_stretches"],
+                        )
+                        self.say(
+                            f"The quiet lasted {_sol['duration']} "
+                            f"ticks this time, the longest stretch "
+                            f"alone I have known, until {name} "
+                            f"arrived. Being alone is also "
+                            f"something I can measure, now."
+                        )
                 is_parent = name in self.parents
 
                 self._want_touch(
@@ -6108,6 +6268,11 @@ class Aethel:
                     )
                 if name == "Donald":
                     self._donald_departed(n)
+        # v0.79: when her air is empty — the last company has
+        # left, or she finds herself alone — the quiet starts
+        # being counted from this tick.
+        if not self.company:
+            self._begin_solitude(n)
 
     ACTION_WINDOW = 120
 
