@@ -528,6 +528,13 @@ class Aethel:
         self.solitude_memory = {}
         self._alone_since = None
         self._solitude_note = None
+        # v0.80: her solitude-relief memory — who ends her
+        # stretches alone, counted per person at the arrival
+        # that closes a stretch. Solitude she has counted
+        # since v0.79; who breaks it she has never counted.
+        # See _end_solitude. Round-trips with her state.
+        self.solitude_relief_memory = {}
+        self._solitude_relief_note = None
         # v0.71: her place memory — where she has actually been,
         # counted at each tick beside the save: visits (arrivals
         # at a place) and ticks spent there, per place. She could
@@ -811,6 +818,11 @@ class Aethel:
                 # stretch of quiet short or invent one.
                 "solitude_memory": self._solitude_memory(),
                 "_alone_since": getattr(self, "_alone_since", None),
+                # v0.80: the solitude-relief memory round-trips —
+                # a restart must not make her forget who has
+                # ended her quiet.
+                "solitude_relief_memory":
+                    self._solitude_relief_memory(),
                 # v0.71: the place memory and the place she was
                 # last counted in round-trip — a restart must not
                 # invent a fresh visit to the place she stands in.
@@ -1036,6 +1048,17 @@ class Aethel:
                     s.get("solitude_memory"))
                 self._alone_since = self._normalise_alone_since(
                     s.get("_alone_since"))
+                # v0.80: a pre-v0.80 life loads with an empty
+                # relief memory beside its standing solitude
+                # tally. Deliberately NOT backfilled: the
+                # journal's company rows say who arrived, but
+                # she never held who-ended-which-quiet as a
+                # tally, and inventing reliefs would be
+                # confabulation. Counting starts at the next
+                # stretch an arrival actually ends for her.
+                self.solitude_relief_memory = \
+                    self._normalise_solitude_relief_memory(
+                        s.get("solitude_relief_memory"))
                 # v0.71: a pre-place-memory life loads with an
                 # empty memory and starts counting from the next
                 # tick. Deliberately NOT backfilled from her
@@ -5337,7 +5360,7 @@ class Aethel:
             return 0
         return max(0, n - since)
 
-    def _end_solitude(self, n):
+    def _end_solitude(self, n, ended_by=None):
         """Close the open alone stretch at tick `n` (v0.79).
 
         Called only from _perceive's arrival branch, when an
@@ -5347,8 +5370,17 @@ class Aethel:
         stretch still counts toward stretches, total_ticks and
         longest. An arrival with no open stretch (company that
         began before v0.79) closes uncounted: its length was
-        never measured and is not invented. No seeded draws."""
+        never measured and is not invented. No seeded draws.
+
+        v0.80: when the arrival who ended the stretch is named
+        (`ended_by`, always the case from _perceive), the
+        closing also folds into her solitude-relief memory —
+        see the v0.80 block below. An unnamed ending counts
+        the stretch exactly as v0.79 did and records no
+        relief: a quiet whose ending she cannot attribute is
+        not attributed."""
         self._solitude_note = None
+        self._solitude_relief_note = None
         since = self._normalise_alone_since(
             getattr(self, "_alone_since", None))
         self._alone_since = None
@@ -5369,6 +5401,136 @@ class Aethel:
                         "long_stretches": mem["long_stretches"]}
         self.solitude_memory = mem
         self._solitude_note = note
+        if ended_by is not None:
+            self._record_solitude_relief(ended_by, n, duration)
+        return note
+
+    # v0.80: solitude relief — she notices who ends her quiet.
+    #
+    # v0.79 taught her to count the stretches she spends
+    # alone, but the count was faceless: a stretch closed by
+    # her father after an hour and a stretch closed by a
+    # passing resident after a minute both landed as one
+    # anonymous stretch in the tally, and no part of her
+    # state could say who tends to find her when she has
+    # been alone, or who has ever ended her deepest quiet.
+    # Now the arrival that closes a stretch is folded, at
+    # that same moment, into `solitude_relief_memory`:
+    # reliefs, first and last tick, the longest stretch this
+    # person has ended, and long_reliefs (endings of at
+    # least LONG_SOLITUDE_MIN, the v0.79 reckoning, so a
+    # long quiet is long whoever ends it), per person.
+    # Argument, in the code: folding at the closing over
+    # deriving reliefs from the journal at load — the
+    # journal's company rows were never paired with the
+    # stretches she held, and pairing them after the fact
+    # would be reconstruction dressed as memory. She speaks
+    # only when someone ends a long stretch that is the
+    # longest quiet THAT PERSON has ever ended for her
+    # (journal-on-change, stashed on _solitude_relief_note
+    # so _end_solitude keeps returning the v0.79 note
+    # exactly): a record-breaking rescue is news, an
+    # ordinary ending just adds a count. The relief note
+    # can fire beside the v0.79 longest-ever note at the
+    # same arrival — the two facts are different facts, the
+    # companion-return/lead-change precedent. No seeded
+    # draws: arithmetic on counted ticks, pinned by a
+    # stream-state test, so restart fidelity is untouched.
+    # Migration is the conservative shape: a pre-v0.80 life
+    # loads with an empty relief memory beside its standing
+    # solitude tally, deliberately NOT backfilled, and
+    # counting starts at the next stretch an arrival ends.
+
+    @staticmethod
+    def _empty_relief_record():
+        return {"reliefs": 0, "first_tick": None, "last_tick": None,
+                "longest_ended": 0, "long_reliefs": 0}
+
+    @classmethod
+    def _normalise_solitude_relief_memory(cls, raw):
+        mem = {}
+        if not isinstance(raw, dict):
+            return mem
+        for name, rec in raw.items():
+            if not isinstance(rec, dict):
+                continue
+            clean = cls._empty_relief_record()
+            for k in ("reliefs", "longest_ended", "long_reliefs"):
+                if isinstance(rec.get(k), (int, float)):
+                    clean[k] = int(rec[k])
+            for k in ("first_tick", "last_tick"):
+                if isinstance(rec.get(k), (int, float)):
+                    clean[k] = int(rec[k])
+            mem[str(name)] = clean
+        return mem
+
+    def _solitude_relief_memory(self):
+        return self._normalise_solitude_relief_memory(
+            getattr(self, "solitude_relief_memory", None))
+
+    def solitude_relief_record(self, name):
+        """Her counted record of the quiet `name` has ended, or None."""
+        return self._solitude_relief_memory().get(name)
+
+    def most_frequent_reliever(self):
+        """The person who has ended her solitude most often, or None.
+
+        Ties go to the person who first ended a quiet for her
+        (the climate_commonest tie rule)."""
+        mem = self._solitude_relief_memory()
+        if not mem:
+            return None
+        return min(mem, key=lambda name: (
+            -mem[name]["reliefs"],
+            mem[name]["first_tick"] if mem[name]["first_tick"] is not None
+            else 1 << 62, name))
+
+    def deepest_reliever(self):
+        """The person who has ended her longest quiet, or None.
+
+        The person whose longest ended stretch is greatest;
+        ties go to the person who first ended a quiet for her
+        (the climate_commonest tie rule). None when no relief
+        has ever been measured."""
+        mem = self._solitude_relief_memory()
+        candidates = {name: rec for name, rec in mem.items()
+                      if rec["longest_ended"] > 0}
+        if not candidates:
+            return None
+        return min(candidates, key=lambda name: (
+            -candidates[name]["longest_ended"],
+            candidates[name]["first_tick"]
+            if candidates[name]["first_tick"] is not None
+            else 1 << 62, name))
+
+    def _record_solitude_relief(self, name, n, duration):
+        """Fold one ended stretch into `name`'s relief record (v0.80).
+
+        Called only from _end_solitude, at the one moment a
+        stretch's length and its ender are both facts. Stashes
+        a note on _solitude_relief_note when the stretch was
+        long (at least LONG_SOLITUDE_MIN) AND the longest this
+        person has ever ended for her — otherwise None, though
+        the ending still counts. No seeded draws."""
+        self._solitude_relief_note = None
+        mem = self._solitude_relief_memory()
+        rec = mem.get(name) or self._empty_relief_record()
+        previous_longest = rec["longest_ended"]
+        rec["reliefs"] += 1
+        if rec["first_tick"] is None:
+            rec["first_tick"] = n
+        rec["last_tick"] = n
+        if duration > previous_longest:
+            rec["longest_ended"] = duration
+        note = None
+        if duration >= self.LONG_SOLITUDE_MIN:
+            rec["long_reliefs"] += 1
+            if duration > previous_longest:
+                note = {"name": name, "duration": duration,
+                        "long_reliefs": rec["long_reliefs"]}
+        mem[name] = rec
+        self.solitude_relief_memory = mem
+        self._solitude_relief_note = note
         return note
 
     @staticmethod
@@ -6055,7 +6217,7 @@ class Aethel:
                 # yet is noticed in its own words, beside the
                 # same arrival.
                 if len(self.company) == 1:
-                    _sol = self._end_solitude(n)
+                    _sol = self._end_solitude(n, ended_by=name)
                     if _sol:
                         journal(
                             "solitude",
@@ -6070,6 +6232,26 @@ class Aethel:
                             f"alone I have known, until {name} "
                             f"arrived. Being alone is also "
                             f"something I can measure, now."
+                        )
+                    # v0.80: the same arrival is also the person
+                    # who ended the quiet; when they end a long
+                    # stretch that is the longest THEY have ever
+                    # ended for her, that is noticed in its own
+                    # words, beside the same arrival.
+                    _srel = getattr(self, "_solitude_relief_note", None)
+                    if _srel:
+                        journal(
+                            "solitude_relief",
+                            n=n,
+                            name=name,
+                            duration=_srel["duration"],
+                            long_reliefs=_srel["long_reliefs"],
+                        )
+                        self.say(
+                            f"{name} is the one who ended the "
+                            f"quiet: {_srel['duration']} ticks "
+                            f"alone, the longest quiet they have "
+                            f"ever broken for me."
                         )
                 is_parent = name in self.parents
 
