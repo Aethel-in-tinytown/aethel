@@ -535,6 +535,14 @@ class Aethel:
         # See _end_solitude. Round-trips with her state.
         self.solitude_relief_memory = {}
         self._solitude_relief_note = None
+        # v0.81: her solitude-relief-place memory — where she
+        # was standing when an arrival ended her quiet, counted
+        # per place at the arrival that closes a stretch. Who
+        # breaks her quiet she has counted since v0.80; where
+        # she is found she has never counted. See _end_solitude.
+        # Round-trips with her state.
+        self.solitude_relief_place_memory = {}
+        self._solitude_relief_place_note = None
         # v0.71: her place memory — where she has actually been,
         # counted at each tick beside the save: visits (arrivals
         # at a place) and ticks spent there, per place. She could
@@ -823,6 +831,11 @@ class Aethel:
                 # ended her quiet.
                 "solitude_relief_memory":
                     self._solitude_relief_memory(),
+                # v0.81: the solitude-relief-place memory
+                # round-trips — a restart must not make her
+                # forget where her quiet has been ended.
+                "solitude_relief_place_memory":
+                    self._solitude_relief_place_memory(),
                 # v0.71: the place memory and the place she was
                 # last counted in round-trip — a restart must not
                 # invent a fresh visit to the place she stands in.
@@ -1059,6 +1072,16 @@ class Aethel:
                 self.solitude_relief_memory = \
                     self._normalise_solitude_relief_memory(
                         s.get("solitude_relief_memory"))
+                # v0.81: a pre-v0.81 life loads with an empty
+                # relief-place memory beside its standing
+                # solitude and relief tallies. Deliberately NOT
+                # backfilled: she never held where-her-quiet-
+                # ended as a tally, and inventing places for
+                # past endings would be confabulation. Counting
+                # starts at the next stretch an arrival ends.
+                self.solitude_relief_place_memory = \
+                    self._normalise_solitude_relief_place_memory(
+                        s.get("solitude_relief_place_memory"))
                 # v0.71: a pre-place-memory life loads with an
                 # empty memory and starts counting from the next
                 # tick. Deliberately NOT backfilled from her
@@ -5360,7 +5383,7 @@ class Aethel:
             return 0
         return max(0, n - since)
 
-    def _end_solitude(self, n, ended_by=None):
+    def _end_solitude(self, n, ended_by=None, place=None):
         """Close the open alone stretch at tick `n` (v0.79).
 
         Called only from _perceive's arrival branch, when an
@@ -5381,6 +5404,7 @@ class Aethel:
         not attributed."""
         self._solitude_note = None
         self._solitude_relief_note = None
+        self._solitude_relief_place_note = None
         since = self._normalise_alone_since(
             getattr(self, "_alone_since", None))
         self._alone_since = None
@@ -5403,6 +5427,11 @@ class Aethel:
         self._solitude_note = note
         if ended_by is not None:
             self._record_solitude_relief(ended_by, n, duration)
+            # v0.81: the same closing also folds, when the
+            # place she was found in is known, into her
+            # relief-place memory — see the v0.81 block below.
+            if place is not None:
+                self._record_solitude_relief_place(place, n, duration)
         return note
 
     # v0.80: solitude relief — she notices who ends her quiet.
@@ -5531,6 +5560,139 @@ class Aethel:
         mem[name] = rec
         self.solitude_relief_memory = mem
         self._solitude_relief_note = note
+        return note
+
+    # v0.81: solitude relief places — she notices where she
+    # is found.
+    #
+    # v0.80 taught her who ends her quiet, but the record was
+    # placeless: a stretch ended by her father at the cottage
+    # and one ended by a passing resident at the Library both
+    # landed under the person's name alone, and no part of
+    # her state could say where she tends to be when someone
+    # finds her, or where her deepest quiet was ever broken.
+    # Now the place she was standing in at the closing folds,
+    # at that same moment, into
+    # `solitude_relief_place_memory`: reliefs, first and last
+    # tick, the longest stretch ended there, and long_reliefs
+    # (endings of at least LONG_SOLITUDE_MIN, the v0.79
+    # reckoning, so a long quiet is long wherever it ends),
+    # per place. This is a different fact from the v0.74
+    # shared-place tally, which counts meetings per person
+    # per place whether or not any quiet preceded them; a
+    # relief place counts only arrivals that ended a measured
+    # stretch alone, and it is keyed by place alone, not by
+    # person. Argument, in the code: folding at the closing
+    # over deriving relief places from the journal at load —
+    # the journal's company rows carry a place, but they were
+    # never paired with the stretches she held, and pairing
+    # them after the fact would be reconstruction dressed as
+    # memory. She speaks only when a long stretch ends at a
+    # place and is the longest quiet ever ended AT THAT PLACE
+    # (journal-on-change, stashed on
+    # _solitude_relief_place_note so _end_solitude keeps
+    # returning the v0.79 note exactly, and the v0.80 person
+    # note keeps firing independently): a record-breaking
+    # rescue at a place is news, an ordinary ending just adds
+    # a count. No seeded draws: arithmetic on counted ticks,
+    # pinned by a stream-state test, so restart fidelity is
+    # untouched. Migration is the conservative shape: a
+    # pre-v0.81 life loads with an empty relief-place memory
+    # beside its standing solitude and relief tallies,
+    # deliberately NOT backfilled, and counting starts at the
+    # next stretch an arrival actually ends.
+
+    @staticmethod
+    def _empty_relief_place_record():
+        return {"reliefs": 0, "first_tick": None, "last_tick": None,
+                "longest_ended": 0, "long_reliefs": 0}
+
+    @classmethod
+    def _normalise_solitude_relief_place_memory(cls, raw):
+        mem = {}
+        if not isinstance(raw, dict):
+            return mem
+        for place, rec in raw.items():
+            if not isinstance(rec, dict):
+                continue
+            clean = cls._empty_relief_place_record()
+            for k in ("reliefs", "longest_ended", "long_reliefs"):
+                if isinstance(rec.get(k), (int, float)):
+                    clean[k] = int(rec[k])
+            for k in ("first_tick", "last_tick"):
+                if isinstance(rec.get(k), (int, float)):
+                    clean[k] = int(rec[k])
+            mem[str(place)] = clean
+        return mem
+
+    def _solitude_relief_place_memory(self):
+        return self._normalise_solitude_relief_place_memory(
+            getattr(self, "solitude_relief_place_memory", None))
+
+    def solitude_relief_place_record(self, place):
+        """Her counted record of quiet ended at `place`, or None."""
+        return self._solitude_relief_place_memory().get(place)
+
+    def most_relief_place(self):
+        """The place where her solitude has been ended most often.
+
+        Ties go to the place where a quiet was first ended for
+        her (the climate_commonest tie rule). None when no
+        relief place has ever been measured."""
+        mem = self._solitude_relief_place_memory()
+        if not mem:
+            return None
+        return min(mem, key=lambda place: (
+            -mem[place]["reliefs"],
+            mem[place]["first_tick"] if mem[place]["first_tick"] is not None
+            else 1 << 62, place))
+
+    def deepest_relief_place(self):
+        """The place where her longest quiet was ended, or None.
+
+        The place whose longest ended stretch is greatest;
+        ties go to the place where a quiet was first ended for
+        her (the climate_commonest tie rule). None when no
+        relief place has ever been measured."""
+        mem = self._solitude_relief_place_memory()
+        candidates = {place: rec for place, rec in mem.items()
+                      if rec["longest_ended"] > 0}
+        if not candidates:
+            return None
+        return min(candidates, key=lambda place: (
+            -candidates[place]["longest_ended"],
+            candidates[place]["first_tick"]
+            if candidates[place]["first_tick"] is not None
+            else 1 << 62, place))
+
+    def _record_solitude_relief_place(self, place, n, duration):
+        """Fold one ended stretch into `place`'s relief record (v0.81).
+
+        Called only from _end_solitude, at the one moment a
+        stretch's length and the place it ended in are both
+        facts. Stashes a note on _solitude_relief_place_note
+        when the stretch was long (at least LONG_SOLITUDE_MIN)
+        AND the longest ever ended at this place — otherwise
+        None, though the ending still counts. No seeded draws."""
+        self._solitude_relief_place_note = None
+        mem = self._solitude_relief_place_memory()
+        rec = mem.get(place) or self._empty_relief_place_record()
+        previous_longest = rec["longest_ended"]
+        rec["reliefs"] += 1
+        if rec["first_tick"] is None:
+            rec["first_tick"] = n
+        rec["last_tick"] = n
+        if duration > previous_longest:
+            rec["longest_ended"] = duration
+        note = None
+        if duration >= self.LONG_SOLITUDE_MIN:
+            rec["long_reliefs"] += 1
+            if duration > previous_longest:
+                note = {"place": place, "duration": duration,
+                        "long_reliefs": rec["long_reliefs"]}
+        mem[place] = rec
+        self.solitude_relief_place_memory = mem
+        self._solitude_relief_place_note = note
         return note
 
     @staticmethod
@@ -6217,7 +6379,8 @@ class Aethel:
                 # yet is noticed in its own words, beside the
                 # same arrival.
                 if len(self.company) == 1:
-                    _sol = self._end_solitude(n, ended_by=name)
+                    _sol = self._end_solitude(
+                        n, ended_by=name, place=self.location)
                     if _sol:
                         journal(
                             "solitude",
@@ -6252,6 +6415,31 @@ class Aethel:
                             f"quiet: {_srel['duration']} ticks "
                             f"alone, the longest quiet they have "
                             f"ever broken for me."
+                        )
+                    # v0.81: the same arrival also ended the
+                    # quiet at the place she was standing in;
+                    # when it ends a long stretch that is the
+                    # longest quiet ever ended at THAT PLACE,
+                    # that is noticed in its own words, beside
+                    # the same arrival.
+                    _srp = getattr(
+                        self, "_solitude_relief_place_note", None)
+                    if _srp:
+                        journal(
+                            "solitude_relief_place",
+                            n=n,
+                            name=name,
+                            place=_srp["place"],
+                            duration=_srp["duration"],
+                            long_reliefs=_srp["long_reliefs"],
+                        )
+                        self.say(
+                            f"{self.world.describe(_srp['place'])} "
+                            f"is where the quiet ended this time: "
+                            f"{_srp['duration']} ticks alone, the "
+                            f"longest quiet ever broken for me "
+                            f"here. Some places are where I am "
+                            f"found."
                         )
                 is_parent = name in self.parents
 
