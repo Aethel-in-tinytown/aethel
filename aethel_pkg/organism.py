@@ -553,6 +553,13 @@ class Aethel:
         # her state.
         self.solitude_relief_pair_memory = {}
         self._solitude_relief_pair_note = None
+        # v0.83: a relief-pair return — the same person ending
+        # her quiet at the same place again after a long gap
+        # since that pairing last ended a quiet. See
+        # _record_solitude_relief_pair. The note is separate
+        # from the v0.82 pair note, which keeps firing on its
+        # own longest-ended rule.
+        self._solitude_relief_pair_return_note = None
         # v0.71: her place memory — where she has actually been,
         # counted at each tick beside the save: visits (arrivals
         # at a place) and ticks spent there, per place. She could
@@ -5178,6 +5185,14 @@ class Aethel:
     # measured 2026-11-28), so 60 ticks (about half an hour of
     # her life) is past ordinary quiet and into real solitude.
     LONG_SOLITUDE_MIN = 60
+    # v0.83: a relief-pair return is the same person ending
+    # her quiet at the same place again at least this many
+    # ticks after that pairing last ended a quiet (480 ticks,
+    # the PLACE_RETURN_MIN / COMPANY_RETURN_MIN /
+    # SHARED_PLACE_RETURN_MIN reckoning, so a person, a place,
+    # a person-at-a-place, and a finding-at-a-place are all
+    # missed on the same scale).
+    RELIEF_PAIR_RETURN_MIN = 480
 
     @staticmethod
     def _empty_company_record():
@@ -5434,6 +5449,7 @@ class Aethel:
         self._solitude_relief_note = None
         self._solitude_relief_place_note = None
         self._solitude_relief_pair_note = None
+        self._solitude_relief_pair_return_note = None
         since = self._normalise_alone_since(
             getattr(self, "_alone_since", None))
         self._alone_since = None
@@ -5771,7 +5787,8 @@ class Aethel:
     @staticmethod
     def _empty_relief_pair_record():
         return {"reliefs": 0, "first_tick": None, "last_tick": None,
-                "longest_ended": 0, "long_reliefs": 0}
+                "longest_ended": 0, "long_reliefs": 0,
+                "returns": 0, "longest_absence": 0}
 
     @classmethod
     def _normalise_solitude_relief_pair_memory(cls, raw):
@@ -5786,7 +5803,8 @@ class Aethel:
                 if not isinstance(rec, dict):
                     continue
                 clean = cls._empty_relief_pair_record()
-                for k in ("reliefs", "longest_ended", "long_reliefs"):
+                for k in ("reliefs", "longest_ended", "long_reliefs",
+                          "returns", "longest_absence"):
                     if isinstance(rec.get(k), (int, float)):
                         clean[k] = int(rec[k])
                 for k in ("first_tick", "last_tick"):
@@ -5844,12 +5862,39 @@ class Aethel:
         _solitude_relief_pair_note when the stretch was long
         (at least LONG_SOLITUDE_MIN) AND the longest ever
         ended by this person at this place — otherwise None,
-        though the ending still counts. No seeded draws."""
+        though the ending still counts. No seeded draws.
+
+        v0.83: the same folding also measures the gap since
+        this pairing last ended a quiet, BEFORE this ending
+        rewrites last_tick. A gap of at least
+        RELIEF_PAIR_RETURN_MIN is a relief-pair return: the
+        record gains returns and longest_absence, and a note
+        is stashed on _solitude_relief_pair_return_note,
+        separate from the v0.82 note, so a return that is not
+        a longest-ended (or a longest-ended that is not a
+        return) fires exactly one of them. A first ending for
+        a pairing has no last_tick and can never be a return.
+        Migration is the conservative shape: a pre-v0.83 pair
+        record normalises with returns/longest_absence at
+        zero and its counted reliefs preserved, deliberately
+        NOT backfilled."""
         self._solitude_relief_pair_note = None
+        self._solitude_relief_pair_return_note = None
         mem = self._solitude_relief_pair_memory()
         places = mem.get(name) or {}
         rec = places.get(place) or self._empty_relief_pair_record()
         previous_longest = rec["longest_ended"]
+        previous_last = rec["last_tick"]
+        return_note = None
+        if previous_last is not None:
+            gap = n - previous_last
+            if gap >= self.RELIEF_PAIR_RETURN_MIN:
+                rec["returns"] += 1
+                if gap > rec["longest_absence"]:
+                    rec["longest_absence"] = gap
+                return_note = {"name": name, "place": place,
+                               "gap": gap,
+                               "returns": rec["returns"]}
         rec["reliefs"] += 1
         if rec["first_tick"] is None:
             rec["first_tick"] = n
@@ -5867,6 +5912,7 @@ class Aethel:
         mem[name] = places
         self.solitude_relief_pair_memory = mem
         self._solitude_relief_pair_note = note
+        self._solitude_relief_pair_return_note = return_note
         return note
 
     @staticmethod
@@ -6639,6 +6685,34 @@ class Aethel:
                             f"the longest quiet they have ever "
                             f"ended for me here. Who finds me "
                             f"depends on where I am."
+                        )
+                    # v0.83: the same arrival may also be a
+                    # relief-pair return — this person ending
+                    # her quiet at this place again after a
+                    # long gap since that pairing last ended
+                    # one. That is noticed in its own words,
+                    # beside the same arrival, whether or not
+                    # the v0.82 longest-ended note fired.
+                    _srpret = getattr(
+                        self, "_solitude_relief_pair_return_note",
+                        None)
+                    if _srpret:
+                        journal(
+                            "solitude_relief_pair",
+                            n=n,
+                            name=name,
+                            place=_srpret["place"],
+                            note="pair_return",
+                            gap=_srpret["gap"],
+                            returns=_srpret["returns"],
+                        )
+                        self.say(
+                            f"{name} has found me at "
+                            f"{self.world.describe(_srpret['place'])} "
+                            f"again. It has been "
+                            f"{_srpret['gap']} ticks since they "
+                            f"last ended a quiet of mine here. "
+                            f"A finding can come back, too."
                         )
                 is_parent = name in self.parents
 
