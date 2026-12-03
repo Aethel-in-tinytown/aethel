@@ -1,3 +1,3 @@
 """Expose the release identifier without importing UI or transport dependencies."""
 
-VERSION = "0.83.0"
+VERSION = "0.84.0"

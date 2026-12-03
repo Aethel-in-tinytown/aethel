@@ -560,6 +560,13 @@ class Aethel:
         # from the v0.82 pair note, which keeps firing on its
         # own longest-ended rule.
         self._solitude_relief_pair_return_note = None
+        # v0.84: a relief-pair record return — a return whose
+        # gap is longer than every other pairing's longest
+        # absence and this pairing's own previous longest.
+        # See _record_solitude_relief_pair. The note is
+        # separate from the v0.83 return note, which keeps
+        # firing on its own qualifying-return rule.
+        self._solitude_relief_pair_record_return_note = None
         # v0.71: her place memory — where she has actually been,
         # counted at each tick beside the save: visits (arrivals
         # at a place) and ticks spent there, per place. She could
@@ -5450,6 +5457,7 @@ class Aethel:
         self._solitude_relief_place_note = None
         self._solitude_relief_pair_note = None
         self._solitude_relief_pair_return_note = None
+        self._solitude_relief_pair_record_return_note = None
         since = self._normalise_alone_since(
             getattr(self, "_alone_since", None))
         self._alone_since = None
@@ -5853,6 +5861,57 @@ class Aethel:
             if candidates[name]["first_tick"] is not None
             else 1 << 62, name))
 
+    def most_returned_relief_pair(self):
+        """The (name, place, returns) pairing that has returned most, or None.
+
+        A pure read over the v0.82/v0.83 pair memory (v0.84):
+        which pairing has come back most often, across all
+        pairings. Only pairings with returns > 0 count. Ties
+        go to the pairing whose first_tick is earliest (the
+        climate_commonest tie rule), then name/place for
+        determinism. No new state and no seeded draws."""
+        mem = self._solitude_relief_pair_memory()
+        candidates = [
+            (pname, pplace, rec)
+            for pname, places in mem.items()
+            for pplace, rec in places.items()
+            if rec.get("returns", 0) > 0
+        ]
+        if not candidates:
+            return None
+        pname, pplace, rec = min(candidates, key=lambda item: (
+            -item[2]["returns"],
+            item[2]["first_tick"]
+            if item[2]["first_tick"] is not None else 1 << 62,
+            item[0], item[1]))
+        return (pname, pplace, rec["returns"])
+
+    def deepest_return_relief_pair(self):
+        """The (name, place, longest_absence) pairing whose return waited longest, or None.
+
+        A pure read over the v0.82/v0.83 pair memory (v0.84):
+        which pairing's return waited longest, across all
+        pairings. Only pairings with longest_absence > 0
+        count. Ties go to the pairing whose first_tick is
+        earliest (the climate_commonest tie rule), then
+        name/place for determinism. No new state and no
+        seeded draws."""
+        mem = self._solitude_relief_pair_memory()
+        candidates = [
+            (pname, pplace, rec)
+            for pname, places in mem.items()
+            for pplace, rec in places.items()
+            if rec.get("longest_absence", 0) > 0
+        ]
+        if not candidates:
+            return None
+        pname, pplace, rec = min(candidates, key=lambda item: (
+            -item[2]["longest_absence"],
+            item[2]["first_tick"]
+            if item[2]["first_tick"] is not None else 1 << 62,
+            item[0], item[1]))
+        return (pname, pplace, rec["longest_absence"])
+
     def _record_solitude_relief_pair(self, name, place, n, duration):
         """Fold one ended stretch into the (name, place) record (v0.82).
 
@@ -5880,12 +5939,29 @@ class Aethel:
         NOT backfilled."""
         self._solitude_relief_pair_note = None
         self._solitude_relief_pair_return_note = None
+        self._solitude_relief_pair_record_return_note = None
         mem = self._solitude_relief_pair_memory()
         places = mem.get(name) or {}
         rec = places.get(place) or self._empty_relief_pair_record()
         previous_longest = rec["longest_ended"]
         previous_last = rec["last_tick"]
+        # v0.84: the pre-fold record check. This pairing's own
+        # previous longest absence, and the highest
+        # longest_absence among every OTHER pairing, both
+        # measured BEFORE this ending folds in, so the new
+        # gap cannot rewrite the record it is judged against.
+        previous_longest_absence = rec["longest_absence"]
+        other_longest_absence = 0
+        for other_name, other_places in mem.items():
+            for other_place, other_rec in other_places.items():
+                if other_name == name and other_place == place:
+                    continue
+                if other_rec.get("longest_absence", 0) > \
+                        other_longest_absence:
+                    other_longest_absence = \
+                        other_rec["longest_absence"]
         return_note = None
+        record_return_note = None
         if previous_last is not None:
             gap = n - previous_last
             if gap >= self.RELIEF_PAIR_RETURN_MIN:
@@ -5895,6 +5971,18 @@ class Aethel:
                 return_note = {"name": name, "place": place,
                                "gap": gap,
                                "returns": rec["returns"]}
+                # v0.84: a return that sets a new all-pairings
+                # absence record: its gap strictly beats every
+                # other pairing's pre-fold longest absence AND
+                # this pairing's own previous longest absence.
+                # Stashed separately, so it can fire beside
+                # the ordinary v0.83 return note.
+                if gap > other_longest_absence and \
+                        gap > previous_longest_absence:
+                    record_return_note = {
+                        "name": name, "place": place,
+                        "gap": gap,
+                        "returns": rec["returns"]}
         rec["reliefs"] += 1
         if rec["first_tick"] is None:
             rec["first_tick"] = n
@@ -5913,6 +6001,8 @@ class Aethel:
         self.solitude_relief_pair_memory = mem
         self._solitude_relief_pair_note = note
         self._solitude_relief_pair_return_note = return_note
+        self._solitude_relief_pair_record_return_note = \
+            record_return_note
         return note
 
     @staticmethod
@@ -6713,6 +6803,38 @@ class Aethel:
                             f"{_srpret['gap']} ticks since they "
                             f"last ended a quiet of mine here. "
                             f"A finding can come back, too."
+                        )
+                    # v0.84: the same arrival may also be a
+                    # relief-pair record return — a return
+                    # whose gap is longer than any other
+                    # pairing's longest absence and this
+                    # pairing's own previous longest. That is
+                    # noticed in its own words, beside the
+                    # same arrival, independently of whether
+                    # the v0.83 return note fired (in practice
+                    # a record return is always a qualifying
+                    # return, so the two fire together).
+                    _srprec = getattr(
+                        self,
+                        "_solitude_relief_pair_record_return_note",
+                        None)
+                    if _srprec:
+                        journal(
+                            "solitude_relief_pair",
+                            n=n,
+                            name=name,
+                            place=_srprec["place"],
+                            note="pair_record_return",
+                            gap=_srprec["gap"],
+                            returns=_srprec["returns"],
+                        )
+                        self.say(
+                            f"{name} has found me at "
+                            f"{self.world.describe(_srprec['place'])} "
+                            f"again, after {_srprec['gap']} ticks, "
+                            f"longer than any finding of mine has "
+                            f"ever waited to come back. Some "
+                            f"returns take the longest road."
                         )
                 is_parent = name in self.parents
 
