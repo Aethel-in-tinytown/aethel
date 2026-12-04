@@ -507,6 +507,14 @@ class Aethel:
         # v0.76: the stashed shared-return notice for the
         # arrival currently being perceived, if any.
         self._company_shared_return_note = None
+        # v0.85: the stashed shared-record-return notice for
+        # the arrival currently being perceived, if any — a
+        # shared return whose gap is longer than every other
+        # pairing's longest absence and this pairing's own
+        # previous longest. See _record_company. The note is
+        # separate from the v0.76 shared-return note, which
+        # keeps firing on its own qualifying-return rule.
+        self._company_shared_record_return_note = None
         # v0.77: the stashed gathering-place notice for the
         # arrival currently being perceived, if any. The
         # gathering sense itself is a read over the v0.74
@@ -6126,6 +6134,58 @@ class Aethel:
             if places[place]["first_tick"] is not None else 1 << 62,
             place))
 
+    def most_returned_shared_place(self):
+        """The (name, place, returns) shared pairing that has returned most, or None.
+
+        A pure read over the v0.74/v0.76 shared-place memory
+        (v0.85): which person-at-a-place pairing has come
+        back together most often, across all pairings. Only
+        pairings with returns > 0 count. Ties go to the
+        pairing whose first_tick is earliest (the
+        climate_commonest tie rule), then name/place for
+        determinism. No new state and no seeded draws."""
+        mem = self._company_place_memory()
+        candidates = [
+            (pname, pplace, rec)
+            for pname, places in mem.items()
+            for pplace, rec in places.items()
+            if rec.get("returns", 0) > 0
+        ]
+        if not candidates:
+            return None
+        pname, pplace, rec = min(candidates, key=lambda item: (
+            -item[2]["returns"],
+            item[2]["first_tick"]
+            if item[2]["first_tick"] is not None else 1 << 62,
+            item[0], item[1]))
+        return (pname, pplace, rec["returns"])
+
+    def deepest_return_shared_place(self):
+        """The (name, place, longest_absence) shared pairing whose return waited longest, or None.
+
+        A pure read over the v0.74/v0.76 shared-place memory
+        (v0.85): which pairing's shared return waited
+        longest, across all pairings. Only pairings with
+        longest_absence > 0 count. Ties go to the pairing
+        whose first_tick is earliest (the climate_commonest
+        tie rule), then name/place for determinism. No new
+        state and no seeded draws."""
+        mem = self._company_place_memory()
+        candidates = [
+            (pname, pplace, rec)
+            for pname, places in mem.items()
+            for pplace, rec in places.items()
+            if rec.get("longest_absence", 0) > 0
+        ]
+        if not candidates:
+            return None
+        pname, pplace, rec = min(candidates, key=lambda item: (
+            -item[2]["longest_absence"],
+            item[2]["first_tick"]
+            if item[2]["first_tick"] is not None else 1 << 62,
+            item[0], item[1]))
+        return (pname, pplace, rec["longest_absence"])
+
     def _record_company(self, name, n, place=None):
         """Fold one arrival into her companionship memory (v0.70).
 
@@ -6165,10 +6225,23 @@ class Aethel:
         place's pre-arrival count, and the place was not
         already her gathering place, the change is stashed on
         _company_gathering_note. No new state and no seeded
-        draws: gathering is a read over the v0.74 tally."""
+        draws: gathering is a read over the v0.74 tally.
+
+        v0.85: the same arrival's shared return (v0.76) can
+        also set a record — its gap strictly beats every
+        other shared pairing's pre-fold longest absence AND
+        this pairing's own previous longest absence. That is
+        stashed on _company_shared_record_return_note,
+        separate from the v0.76 shared-return note, so a
+        record shared return fires both, and an ordinary one
+        fires the v0.76 note alone. The cross-pairing readers
+        most_returned_shared_place() and
+        deepest_return_shared_place() are pure reads over the
+        same tally. No new state and no seeded draws."""
         self._company_place_note = None
         self._company_first_place_note = None
         self._company_shared_return_note = None
+        self._company_shared_record_return_note = None
         self._company_gathering_note = None
         if isinstance(place, str) and place:
             prev_usual = self.usual_place_for(name)
@@ -6211,6 +6284,23 @@ class Aethel:
             if sp_rec["last_tick"] is not None:
                 shared_gap = n - sp_rec["last_tick"]
                 if shared_gap >= self.SHARED_PLACE_RETURN_MIN:
+                    # v0.85: the pre-fold record check. This
+                    # pairing's own previous longest absence,
+                    # and the highest longest_absence among
+                    # every OTHER shared pairing, both measured
+                    # BEFORE this arrival folds in, so the new
+                    # gap cannot rewrite the record it is
+                    # judged against.
+                    prev_shared_longest = sp_rec["longest_absence"]
+                    other_shared_longest = 0
+                    for _oname, _oplaces in sp.items():
+                        for _oplace, _orec in _oplaces.items():
+                            if _oname == name and _oplace == place:
+                                continue
+                            if _orec.get("longest_absence", 0) > \
+                                    other_shared_longest:
+                                other_shared_longest = \
+                                    _orec["longest_absence"]
                     sp_rec["returns"] += 1
                     if shared_gap > sp_rec["longest_absence"]:
                         sp_rec["longest_absence"] = shared_gap
@@ -6218,6 +6308,24 @@ class Aethel:
                         "name": name, "place": place,
                         "gap": shared_gap,
                         "returns": sp_rec["returns"]}
+                    # v0.85: a shared return that sets a new
+                    # all-pairings absence record: its gap
+                    # strictly beats every other pairing's
+                    # pre-fold longest absence AND this
+                    # pairing's own previous longest absence.
+                    # Stashed separately, so it can fire beside
+                    # the ordinary v0.76 shared-return note. A
+                    # first qualifying return, when no other
+                    # pairing holds a longer absence, IS a
+                    # record: its gap beats the other pairings'
+                    # longest absence (zero when none has one)
+                    # and its own previous longest (zero).
+                    if shared_gap > other_shared_longest and \
+                            shared_gap > prev_shared_longest:
+                        self._company_shared_record_return_note = {
+                            "name": name, "place": place,
+                            "gap": shared_gap,
+                            "returns": sp_rec["returns"]}
             if sp_rec["first_tick"] is None:
                 sp_rec["first_tick"] = n
             sp_rec["meetings"] += 1
@@ -6970,6 +7078,36 @@ class Aethel:
                         f"together. We last met here "
                         f"{_csret['gap']} ticks ago. "
                         f"A place can wait for two people at once."
+                    )
+                # v0.85: the same arrival may also be a shared
+                # record return — a shared return whose gap is
+                # longer than any other shared pairing's longest
+                # absence and this pairing's own previous
+                # longest. That is noticed in its own words,
+                # beside the same arrival, independently of
+                # whether the v0.76 shared-return note fired
+                # (in practice a record shared return is always
+                # a qualifying shared return, so the two fire
+                # together).
+                _csrec = getattr(
+                    self, "_company_shared_record_return_note", None)
+                if _csrec:
+                    journal(
+                        "shared_place",
+                        n=n,
+                        name=name,
+                        place=_csrec["place"],
+                        note="shared_record_return",
+                        gap=_csrec["gap"],
+                        returns=_csrec["returns"],
+                    )
+                    self.say(
+                        f"{name} and I are back at "
+                        f"{self.world.describe(_csrec['place'])} "
+                        f"together, after {_csrec['gap']} ticks, "
+                        f"longer than any shared place of ours "
+                        f"has ever waited for us both. Some "
+                        f"places wait the longest."
                     )
                 # v0.77: a place becoming the ground where she
                 # has met the most different people is noticed in
