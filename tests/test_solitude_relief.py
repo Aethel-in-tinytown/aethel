@@ -160,7 +160,8 @@ class TestSolitudeRelief(unittest.TestCase):
                  "Bad": "junk"}),
             {"Star": {"reliefs": 3, "first_tick": None,
                       "last_tick": None, "longest_ended": 90,
-                      "long_reliefs": 0}})
+                      "long_reliefs": 0, "returns": 0,
+                      "longest_absence": 0}})
 
 
 if __name__ == "__main__":

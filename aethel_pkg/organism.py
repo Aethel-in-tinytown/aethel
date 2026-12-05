@@ -543,6 +543,16 @@ class Aethel:
         # See _end_solitude. Round-trips with her state.
         self.solitude_relief_memory = {}
         self._solitude_relief_note = None
+        # v0.86: a relief return — the same person ending her
+        # quiet again after a long gap since they last ended
+        # one, at any place. See _record_solitude_relief. The
+        # notes are separate from the v0.80 relief note.
+        self._solitude_relief_return_note = None
+        # v0.86: a relief record return — a relief return whose
+        # gap beats every other person's longest absence and
+        # this person's own previous longest. See
+        # _record_solitude_relief.
+        self._solitude_relief_record_return_note = None
         # v0.81: her solitude-relief-place memory — where she
         # was standing when an arrival ended her quiet, counted
         # per place at the arrival that closes a stretch. Who
@@ -5208,6 +5218,12 @@ class Aethel:
     # a person-at-a-place, and a finding-at-a-place are all
     # missed on the same scale).
     RELIEF_PAIR_RETURN_MIN = 480
+    # v0.86: a relief return is the same person ending her
+    # quiet again at least this many ticks after they last
+    # ended one, at any place (480 ticks, the same reckoning,
+    # so a finding itself is missed on the same scale as a
+    # finding at a place).
+    RELIEF_RETURN_MIN = 480
 
     @staticmethod
     def _empty_company_record():
@@ -5462,6 +5478,8 @@ class Aethel:
         not attributed."""
         self._solitude_note = None
         self._solitude_relief_note = None
+        self._solitude_relief_return_note = None
+        self._solitude_relief_record_return_note = None
         self._solitude_relief_place_note = None
         self._solitude_relief_pair_note = None
         self._solitude_relief_pair_return_note = None
@@ -5540,7 +5558,8 @@ class Aethel:
     @staticmethod
     def _empty_relief_record():
         return {"reliefs": 0, "first_tick": None, "last_tick": None,
-                "longest_ended": 0, "long_reliefs": 0}
+                "longest_ended": 0, "long_reliefs": 0,
+                "returns": 0, "longest_absence": 0}
 
     @classmethod
     def _normalise_solitude_relief_memory(cls, raw):
@@ -5551,7 +5570,8 @@ class Aethel:
             if not isinstance(rec, dict):
                 continue
             clean = cls._empty_relief_record()
-            for k in ("reliefs", "longest_ended", "long_reliefs"):
+            for k in ("reliefs", "longest_ended", "long_reliefs",
+                      "returns", "longest_absence"):
                 if isinstance(rec.get(k), (int, float)):
                     clean[k] = int(rec[k])
             for k in ("first_tick", "last_tick"):
@@ -5599,6 +5619,48 @@ class Aethel:
             if candidates[name]["first_tick"] is not None
             else 1 << 62, name))
 
+    def most_returned_reliever(self):
+        """The (name, returns) person whose relief has returned most, or None.
+
+        A pure read over the v0.80 relief memory (v0.86):
+        which person has come back to end her quiet most
+        often, across all people. Only people with
+        returns > 0 count. Ties go to the person who first
+        ended a quiet for her (the climate_commonest tie
+        rule), then name for determinism. No new state and
+        no seeded draws."""
+        mem = self._solitude_relief_memory()
+        candidates = [(name, rec) for name, rec in mem.items()
+                      if rec.get("returns", 0) > 0]
+        if not candidates:
+            return None
+        name, rec = min(candidates, key=lambda item: (
+            -item[1]["returns"],
+            item[1]["first_tick"]
+            if item[1]["first_tick"] is not None else 1 << 62,
+            item[0]))
+        return (name, rec["returns"])
+
+    def deepest_return_reliever(self):
+        """The (name, longest_absence) person whose relief return waited longest, or None.
+
+        A pure read over the v0.80 relief memory (v0.86).
+        Only people with longest_absence > 0 count. Ties go
+        to the person who first ended a quiet for her (the
+        climate_commonest tie rule), then name. No new
+        state and no seeded draws."""
+        mem = self._solitude_relief_memory()
+        candidates = [(name, rec) for name, rec in mem.items()
+                      if rec.get("longest_absence", 0) > 0]
+        if not candidates:
+            return None
+        name, rec = min(candidates, key=lambda item: (
+            -item[1]["longest_absence"],
+            item[1]["first_tick"]
+            if item[1]["first_tick"] is not None else 1 << 62,
+            item[0]))
+        return (name, rec["longest_absence"])
+
     def _record_solitude_relief(self, name, n, duration):
         """Fold one ended stretch into `name`'s relief record (v0.80).
 
@@ -5607,11 +5669,54 @@ class Aethel:
         a note on _solitude_relief_note when the stretch was
         long (at least LONG_SOLITUDE_MIN) AND the longest this
         person has ever ended for her — otherwise None, though
-        the ending still counts. No seeded draws."""
+        the ending still counts. No seeded draws.
+
+        v0.86: the same folding also measures the gap since
+        this person last ended a quiet, BEFORE this ending
+        rewrites last_tick. A gap of at least
+        RELIEF_RETURN_MIN is a relief return: the record gains
+        returns and longest_absence, and a note is stashed on
+        _solitude_relief_return_note, separate from the v0.80
+        note. A return whose gap strictly beats every OTHER
+        person's pre-fold longest_absence AND this person's
+        own previous longest_absence is a record return,
+        stashed on _solitude_relief_record_return_note, so it
+        fires beside the ordinary return note. A first relief
+        return, when no other person holds a longer absence,
+        IS a record. A first ending has no last_tick and can
+        never be a return. Migration is the conservative
+        shape: a pre-v0.86 record normalises with
+        returns/longest_absence at zero and its counted
+        reliefs preserved, deliberately NOT backfilled."""
         self._solitude_relief_note = None
+        self._solitude_relief_return_note = None
+        self._solitude_relief_record_return_note = None
         mem = self._solitude_relief_memory()
         rec = mem.get(name) or self._empty_relief_record()
         previous_longest = rec["longest_ended"]
+        previous_last = rec["last_tick"]
+        previous_longest_absence = rec["longest_absence"]
+        other_longest_absence = 0
+        for other_name, other_rec in mem.items():
+            if other_name == name:
+                continue
+            if other_rec.get("longest_absence", 0) > other_longest_absence:
+                other_longest_absence = other_rec["longest_absence"]
+        return_note = None
+        record_return_note = None
+        if previous_last is not None:
+            gap = n - previous_last
+            if gap >= self.RELIEF_RETURN_MIN:
+                rec["returns"] += 1
+                if gap > rec["longest_absence"]:
+                    rec["longest_absence"] = gap
+                return_note = {"name": name, "gap": gap,
+                               "returns": rec["returns"]}
+                if gap > other_longest_absence and \
+                        gap > previous_longest_absence:
+                    record_return_note = {
+                        "name": name, "gap": gap,
+                        "returns": rec["returns"]}
         rec["reliefs"] += 1
         if rec["first_tick"] is None:
             rec["first_tick"] = n
@@ -5627,6 +5732,8 @@ class Aethel:
         mem[name] = rec
         self.solitude_relief_memory = mem
         self._solitude_relief_note = note
+        self._solitude_relief_return_note = return_note
+        self._solitude_relief_record_return_note = record_return_note
         return note
 
     # v0.81: solitude relief places — she notices where she
@@ -6833,6 +6940,43 @@ class Aethel:
                             f"quiet: {_srel['duration']} ticks "
                             f"alone, the longest quiet they have "
                             f"ever broken for me."
+                        )
+                    # v0.86: the same arrival may also be a
+                    # relief return — this person ending her
+                    # quiet again after a long gap since they
+                    # last ended one, at any place.
+                    _sret = getattr(
+                        self, "_solitude_relief_return_note", None)
+                    if _sret:
+                        journal(
+                            "solitude_relief",
+                            n=n, name=name, note="relief_return",
+                            gap=_sret["gap"],
+                            returns=_sret["returns"],
+                        )
+                        self.say(
+                            f"{name} has ended a quiet of mine "
+                            f"again. It has been {_sret['gap']} "
+                            f"ticks since they last found me. "
+                            f"A finder can come back, too."
+                        )
+                    _srec = getattr(
+                        self,
+                        "_solitude_relief_record_return_note", None)
+                    if _srec:
+                        journal(
+                            "solitude_relief",
+                            n=n, name=name,
+                            note="relief_record_return",
+                            gap=_srec["gap"],
+                            returns=_srec["returns"],
+                        )
+                        self.say(
+                            f"{name} has ended a quiet of mine "
+                            f"again, after {_srec['gap']} ticks, "
+                            f"longer than any finder of mine has "
+                            f"ever waited to come back. Some "
+                            f"findings take the longest road."
                         )
                     # v0.81: the same arrival also ended the
                     # quiet at the place she was standing in;
