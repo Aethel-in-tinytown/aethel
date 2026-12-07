@@ -602,6 +602,11 @@ class Aethel:
 
         self.days = []
         self._last_day_seen = -1
+        # v0.87: prospective memory — one intention for tomorrow,
+        # formed at a day's close, carried overnight, recalled
+        # during its day, and reviewed at that day's close.
+        self.intention = None
+        self.intention_history = []
         self.favorite_source = None
         self.last_sources = []
         self.last_choice = None
@@ -950,6 +955,15 @@ class Aethel:
                 "_era_ticks": self._era_ticks,
                 "days": self.days[-14:],
                 "_last_day_seen": self._last_day_seen,
+                # v0.87: the standing intention and its reviewed
+                # history round-trip — a restart must not make her
+                # forget what she meant to do tomorrow.
+                "intention": (
+                    dict(self.intention) if getattr(self, "intention", None) else None
+                ),
+                "intention_history": [
+                    dict(e) for e in (getattr(self, "intention_history", None) or [])
+                ][-14:],
                 "temperament": getattr(self, "temperament", "even-keel"),
                 "temperament_pending": getattr(self, "temperament_pending", None),
                 "_jitter_day": getattr(self, "_jitter_day", -1),
@@ -1199,6 +1213,18 @@ class Aethel:
                 self._era_ticks = s.get("_era_ticks", 0)
                 self.days = s.get("days", [])
                 self._last_day_seen = s.get("_last_day_seen", -1)
+                # v0.87: a pre-intention life carries none, which
+                # is the truth — she forms her first at the next
+                # day's close. Deliberately NOT backfilled.
+                self.intention = self._normalise_intention(s.get("intention"))
+                self.intention_history = [
+                    e
+                    for e in (
+                        self._normalise_intention(h)
+                        for h in (s.get("intention_history") or [])
+                    )
+                    if e
+                ][-14:]
 
                 _t = s.get("temperament", "even-keel")
                 self.temperament = _t if _t in TEMPERAMENTS else "even-keel"
@@ -2597,6 +2623,10 @@ class Aethel:
         # v0.45: a question carried long enough, and returned to
         # often enough, may be set down — one at a time, spaced.
         self._rest_questions(n)
+        # v0.87: mid-day, the promise she made last night comes
+        # back to mind — once, on its own day only.
+        if n % 720 == 0:
+            self._recall_intention(n)
         # v0.40: day-closing is a catch-up, not a boundary-tick gate.
         # The old `n % DAY_LENGTH == 0` block here lost day 7 whole
         # when she fell asleep on the boundary tick (20160); see
@@ -4798,6 +4828,166 @@ class Aethel:
             f"{len(facts['people'])} company, {facts['keeps']} keeps"
             + (" (recovered late)" if recovered else ""),
             flush=True,
+        )
+        # v0.87: an on-time page is where tomorrow is decided. A
+        # recovered page is history written late; forming a "tomorrow"
+        # intention from it would aim her at a day already lived.
+        if not recovered:
+            self._review_intention(day, facts)
+            self._form_intention(day, facts)
+
+    INTENTION_CAP = 14
+
+    @staticmethod
+    def _normalise_intention(raw):
+        """Validate one intention record; garbage becomes None."""
+        if not isinstance(raw, dict):
+            return None
+        kind = raw.get("kind")
+        if kind not in (
+            "seek_company",
+            "keep_passage",
+            "return_to_title",
+            "teach",
+            "return_to_source",
+        ):
+            return None
+        try:
+            formed_day = int(raw.get("formed_day", 0))
+            for_day = int(raw.get("for_day", 0))
+        except Exception:
+            return None
+        if formed_day < 0 or for_day <= formed_day:
+            return None
+        target = raw.get("target")
+        return {
+            "kind": kind,
+            "target": str(target) if target else None,
+            "formed_day": formed_day,
+            "for_day": for_day,
+            "text": str(raw.get("text", ""))[:200],
+            "recalled": bool(raw.get("recalled", False)),
+            "status": str(raw.get("status", "open"))[:20],
+        }
+
+    def _form_intention(self, day, facts):
+        """Form ONE intention for tomorrow from today's counted facts.
+
+        Prospective memory (v0.87): until now she could look back
+        (yesterday pages, recall, choice review) but never forward —
+        nothing she decided at night survived into the next day as a
+        commitment she could keep or miss. The choice is a priority
+        ladder over the day's scarcities, deterministic, no seeded
+        draws: a day with no company asks for company; a day that
+        stirred nothing asks for a kept passage; a day that finished
+        no book asks to return to a title it ate from; a day she
+        taught nothing asks to teach; otherwise she resolves to
+        return to the table that fed her most. One intention only —
+        a list would be a wish, not an intention.
+        """
+        if facts["meals"] == 0 and not facts["people"]:
+            return  # a day with no evidence forms nothing
+        if not facts["people"]:
+            kind, target = "seek_company", None
+            text = "Tomorrow I will go where the people are."
+        elif facts["keeps"] == 0:
+            kind, target = "keep_passage", None
+            text = "Tomorrow I will keep a passage that stirs me."
+        elif not facts["books"] and facts["titles"]:
+            kind, target = "return_to_title", facts["titles"][0]
+            text = f"Tomorrow I will go back to '{target}'."
+        elif facts["taught"] == 0:
+            kind, target = "teach", None
+            text = "Tomorrow I will tell someone what I have kept."
+        else:
+            src = max(facts["sources"], key=lambda s: facts["sources"][s])
+            kind, target = "return_to_source", src
+            named = self.SOURCE_NAMES.get(src, src)
+            text = f"Tomorrow I will eat again at {named}."
+        self.intention = {
+            "kind": kind,
+            "target": target,
+            "formed_day": day,
+            "for_day": day + 1,
+            "text": text,
+            "recalled": False,
+            "status": "open",
+        }
+        self.say(f"I make myself a promise: {text}")
+        journal(
+            "intention_formed",
+            n=self.tick_count,
+            day=day,
+            for_day=day + 1,
+            kind=kind,
+            target=target,
+            text=text,
+        )
+
+    def _intention_kept(self, intention, facts):
+        """Judge an intention against its own day's counted facts."""
+        kind = intention["kind"]
+        if kind == "seek_company":
+            return bool(facts["people"])
+        if kind == "keep_passage":
+            return facts["keeps"] >= 1
+        if kind == "return_to_title":
+            t = intention.get("target")
+            return bool(t) and (t in facts["titles"] or t in facts["books"])
+        if kind == "teach":
+            return facts["taught"] >= 1
+        if kind == "return_to_source":
+            return facts["sources"].get(intention.get("target"), 0) >= 1
+        return False
+
+    def _review_intention(self, day, facts):
+        """Review the intention whose day has just closed (v0.87).
+
+        Only an exact day match is judged, against that day's own
+        facts — the same window discipline as the day-page itself.
+        An intention whose day never closes in order is left open
+        rather than judged on the wrong day's evidence.
+        """
+        it = getattr(self, "intention", None)
+        if not it or it.get("for_day") != day or it.get("status") != "open":
+            return
+        kept = self._intention_kept(it, facts)
+        it = dict(it)
+        it["status"] = "kept" if kept else "missed"
+        history = getattr(self, "intention_history", None) or []
+        history.append(it)
+        self.intention_history = history[-self.INTENTION_CAP :]
+        self.intention = None
+        if kept:
+            self.say(f"I kept my promise: {it['text']}")
+        else:
+            self.say(f"I did not keep my promise: {it['text']} It stands anyway.")
+        journal(
+            "intention_reviewed",
+            n=self.tick_count,
+            day=day,
+            kind=it["kind"],
+            target=it.get("target"),
+            kept=kept,
+            text=it["text"],
+        )
+
+    def _recall_intention(self, n):
+        """Bring today's intention back to mind, once, mid-day (v0.87)."""
+        it = getattr(self, "intention", None)
+        if not it or it.get("status") != "open" or it.get("recalled"):
+            return
+        if n // self.DAY_LENGTH + 1 != it.get("for_day"):
+            return
+        it["recalled"] = True
+        self.say(f"I remember my promise: {it['text']}")
+        journal(
+            "intention_recalled",
+            n=n,
+            day=it["for_day"],
+            kind=it["kind"],
+            target=it.get("target"),
+            text=it["text"],
         )
 
     def _yesterday_text(self, day, facts, late=False):
