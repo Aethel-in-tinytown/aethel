@@ -2625,8 +2625,11 @@ class Aethel:
         self._rest_questions(n)
         # v0.87: mid-day, the promise she made last night comes
         # back to mind — once, on its own day only.
+        # v0.88: at the same mid-day moment, once she has recalled
+        # it, the promise moves her feet — once, on its own day.
         if n % 720 == 0:
             self._recall_intention(n)
+            self._pursue_intention(n)
         # v0.40: day-closing is a catch-up, not a boundary-tick gate.
         # The old `n % DAY_LENGTH == 0` block here lost day 7 whole
         # when she fell asleep on the boundary tick (20160); see
@@ -4867,6 +4870,9 @@ class Aethel:
             "for_day": for_day,
             "text": str(raw.get("text", ""))[:200],
             "recalled": bool(raw.get("recalled", False)),
+            # v0.88: a pre-pursuit life has recalled but never acted;
+            # False is the honest default, never backfilled.
+            "acted": bool(raw.get("acted", False)),
             "status": str(raw.get("status", "open"))[:20],
         }
 
@@ -4911,6 +4917,7 @@ class Aethel:
             "for_day": day + 1,
             "text": text,
             "recalled": False,
+            "acted": False,
             "status": "open",
         }
         self.say(f"I make myself a promise: {text}")
@@ -4987,6 +4994,98 @@ class Aethel:
             day=it["for_day"],
             kind=it["kind"],
             target=it.get("target"),
+            text=it["text"],
+        )
+
+    def _intention_destination(self, intention):
+        """Where an intention's own words point her feet (v0.88).
+
+        A fixed reading of each kind, no seeded draws: company and
+        telling live where the crowd is (the Tavern); a kept passage
+        and a book she means to return to live at the Old Bookshop;
+        a title that is not one of her books is looked up at the
+        Library; returning to a source means going to that source's
+        own place, and a source with no place of its own points
+        nowhere. An unknown kind points nowhere.
+        """
+        kind = intention.get("kind")
+        if kind in ("seek_company", "teach"):
+            return "hackernews"
+        if kind == "keep_passage":
+            return "classic"
+        if kind == "return_to_title":
+            target = intention.get("target")
+            titles = {
+                b.get("title") for b in (getattr(self, "reading_list", None) or [])
+            }
+            return "classic" if target in titles else "wikipedia"
+        if kind == "return_to_source":
+            target = intention.get("target")
+            return target if target in self.SOURCE_NAMES else None
+        return None
+
+    def _pursue_intention(self, n):
+        """Act on today's intention, once: go where it points (v0.88).
+
+        v0.87 gave her prospective memory but the promise only ever
+        spoke: recalled at mid-day, judged at day close, and her
+        feet never once moved because of it — a kept intention was
+        luck, not follow-through. Now, at the same mid-day moment
+        and only after the recall, an open intention whose day is
+        today moves her once toward the place its own words name.
+        The move is the crossroads move (location set, the place
+        wanted and learned, the walk counted) minus the argument:
+        this urge was already deliberated last night, when she
+        made the promise. One pursuit per intention (the `acted`
+        flag, round-tripped with the record); a pursuit spends
+        nothing and guarantees nothing — the day close still judges
+        the promise against the day's counted facts, so going is
+        not keeping, and the review stays honest. No seeded draws:
+        the destination is a fixed reading of the kind, so restart
+        fidelity is untouched.
+        """
+        it = getattr(self, "intention", None)
+        if not it or it.get("status") != "open" or it.get("acted"):
+            return
+        if not it.get("recalled"):
+            return  # she acts on a promise she has brought to mind
+        if n // self.DAY_LENGTH + 1 != it.get("for_day"):
+            return
+        dest = self._intention_destination(it)
+        if not dest:
+            return  # nowhere honest to go; the flag stays unspent
+        it["acted"] = True
+        already = self.location == dest
+        if not already:
+            self.location = dest
+            self._want_touch(
+                place_id(dest),
+                "place",
+                self._place_label(dest),
+                quality=0.4,
+                learn=0.01,
+                w=0.45,
+            )
+            self._acted("went")
+        try:
+            label = self.world.describe(dest)
+        except Exception:
+            label = dest
+        if already:
+            self.say(
+                f"My promise moves me, and I am already where it "
+                f"points: {label}. {it['text']}"
+            )
+        else:
+            self.say(f"My promise moves my feet: {it['text']} I go to {label}.")
+        journal(
+            "intention_pursued",
+            n=n,
+            day=it["for_day"],
+            kind=it["kind"],
+            target=it.get("target"),
+            destination=dest,
+            already_there=already,
             text=it["text"],
         )
 
