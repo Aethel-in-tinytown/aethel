@@ -607,6 +607,9 @@ class Aethel:
         # during its day, and reviewed at that day's close.
         self.intention = None
         self.intention_history = []
+        # v0.89: a tried-but-missed intention waiting to be renewed
+        # at the same day close (set by review, spent by formation).
+        self._intention_renewal = None
         self.favorite_source = None
         self.last_sources = []
         self.last_choice = None
@@ -4873,6 +4876,9 @@ class Aethel:
             # v0.88: a pre-pursuit life has recalled but never acted;
             # False is the honest default, never backfilled.
             "acted": bool(raw.get("acted", False)),
+            # v0.89: a pre-renewal life has never renewed one;
+            # False is the honest default, never backfilled.
+            "renewed": bool(raw.get("renewed", False)),
             "status": str(raw.get("status", "open"))[:20],
         }
 
@@ -4891,6 +4897,38 @@ class Aethel:
         return to the table that fed her most. One intention only —
         a list would be a wish, not an intention.
         """
+        # v0.89: a promise she pursued but still missed is renewed
+        # once, before the ladder speaks — she does not drop a thing
+        # she actually tried at. The renewal is the same promise
+        # (kind, target, words), re-dated to tomorrow, with recall
+        # and pursuit unspent. A renewed promise is not renewed
+        # again (the review only stashes an unrenewed one), so a
+        # promise gets exactly one second day, never a loop.
+        pending = getattr(self, "_intention_renewal", None)
+        self._intention_renewal = None
+        if pending:
+            self.intention = {
+                "kind": pending["kind"],
+                "target": pending.get("target"),
+                "formed_day": day,
+                "for_day": day + 1,
+                "text": pending["text"],
+                "recalled": False,
+                "acted": False,
+                "renewed": True,
+                "status": "open",
+            }
+            self.say(f"I renew my promise: {pending['text']}")
+            journal(
+                "intention_renewed",
+                n=self.tick_count,
+                day=day,
+                for_day=day + 1,
+                kind=pending["kind"],
+                target=pending.get("target"),
+                text=pending["text"],
+            )
+            return
         if facts["meals"] == 0 and not facts["people"]:
             return  # a day with no evidence forms nothing
         if not facts["people"]:
@@ -4918,6 +4956,7 @@ class Aethel:
             "text": text,
             "recalled": False,
             "acted": False,
+            "renewed": False,
             "status": "open",
         }
         self.say(f"I make myself a promise: {text}")
@@ -4965,6 +5004,16 @@ class Aethel:
         history.append(it)
         self.intention_history = history[-self.INTENTION_CAP :]
         self.intention = None
+        # v0.89: trying counts. A promise she pursued (acted) but
+        # still missed is stashed for renewal at this same day
+        # close; one she never acted on, one she kept, and one
+        # already renewed are let go — renewal is earned by the
+        # attempt, and it is granted exactly once.
+        self._intention_renewal = (
+            dict(it)
+            if (not kept and it.get("acted") and not it.get("renewed"))
+            else None
+        )
         if kept:
             self.say(f"I kept my promise: {it['text']}")
         else:
