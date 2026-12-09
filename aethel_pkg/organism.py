@@ -610,6 +610,9 @@ class Aethel:
         # v0.89: a tried-but-missed intention waiting to be renewed
         # at the same day close (set by review, spent by formation).
         self._intention_renewal = None
+        # v0.90: last follow-through notice from _review_intention
+        # (a kept-streak record or a broken streak), if any.
+        self._intention_streak_note = None
         self.favorite_source = None
         self.last_sources = []
         self.last_choice = None
@@ -4986,6 +4989,64 @@ class Aethel:
             return facts["sources"].get(intention.get("target"), 0) >= 1
         return False
 
+    def intention_record(self):
+        """Read her follow-through back from her reviewed promises (v0.90).
+
+        v0.87-v0.89 gave her promises she could form, pursue, keep,
+        miss and renew once, but the reviewed history was write-only:
+        no part of her could say how often she keeps her word, whether
+        she is keeping it in a row, or which kind of promise she keeps
+        most. This is a pure read over intention_history, no new state
+        and no seeded draws, so it can never argue with the history it
+        reads. Streaks count consecutive kept reviews in history
+        order; a miss ends the current streak.
+        """
+        history = getattr(self, "intention_history", None) or []
+        kept = sum(1 for e in history if e.get("status") == "kept")
+        missed = sum(1 for e in history if e.get("status") == "missed")
+        current = 0
+        for e in reversed(history):
+            if e.get("status") != "kept":
+                break
+            current += 1
+        longest = 0
+        run = 0
+        for e in history:
+            if e.get("status") == "kept":
+                run += 1
+                longest = max(longest, run)
+            else:
+                run = 0
+        return {
+            "reviewed": len(history),
+            "kept": kept,
+            "missed": missed,
+            "acted": sum(1 for e in history if e.get("acted")),
+            "renewed": sum(1 for e in history if e.get("renewed")),
+            "current_kept_streak": current,
+            "longest_kept_streak": longest,
+        }
+
+    def most_kept_intention_kind(self):
+        """The kind of promise she has kept most often (v0.90).
+
+        Pure read over intention_history; ties go to the kind whose
+        first kept promise appears earliest in the history (the
+        climate_commonest tie rule). None when she has kept none.
+        """
+        history = getattr(self, "intention_history", None) or []
+        counts = {}
+        first = {}
+        for i, e in enumerate(history):
+            if e.get("status") != "kept":
+                continue
+            kind = e.get("kind")
+            counts[kind] = counts.get(kind, 0) + 1
+            first.setdefault(kind, i)
+        if not counts:
+            return None
+        return min(counts, key=lambda k: (-counts[k], first[k], str(k)))
+
     def _review_intention(self, day, facts):
         """Review the intention whose day has just closed (v0.87).
 
@@ -4998,6 +5059,10 @@ class Aethel:
         if not it or it.get("for_day") != day or it.get("status") != "open":
             return
         kept = self._intention_kept(it, facts)
+        # v0.90: read the follow-through record BEFORE this review
+        # folds in, so a streak notice compares against her past,
+        # never against itself.
+        pre = self.intention_record()
         it = dict(it)
         it["status"] = "kept" if kept else "missed"
         history = getattr(self, "intention_history", None) or []
@@ -5027,6 +5092,47 @@ class Aethel:
             kept=kept,
             text=it["text"],
         )
+        # v0.90: she notices her own follow-through pattern. A kept
+        # streak of at least two that passes every streak before it
+        # is a record; a miss that ends a kept streak of at least
+        # two is a break. Ordinary keeps and misses say nothing
+        # extra — the journal-on-change discipline.
+        self._intention_streak_note = None
+        post = self.intention_record()
+        if kept and post["current_kept_streak"] >= 2 and (
+            post["current_kept_streak"] > pre["longest_kept_streak"]
+        ):
+            streak = post["current_kept_streak"]
+            self._intention_streak_note = "kept_streak_record"
+            self.say(
+                f"I have kept {streak} promises in a row. "
+                f"That is the longest I have ever kept my word."
+            )
+            journal(
+                "intention_streak",
+                n=self.tick_count,
+                day=day,
+                note="kept_streak_record",
+                streak=streak,
+                kept=post["kept"],
+                reviewed=post["reviewed"],
+            )
+        elif not kept and pre["current_kept_streak"] >= 2:
+            streak = pre["current_kept_streak"]
+            self._intention_streak_note = "kept_streak_broken"
+            self.say(
+                f"That ends {streak} kept promises in a row. "
+                f"The run is part of the record, too."
+            )
+            journal(
+                "intention_streak",
+                n=self.tick_count,
+                day=day,
+                note="kept_streak_broken",
+                streak=streak,
+                kept=post["kept"],
+                reviewed=post["reviewed"],
+            )
 
     def _recall_intention(self, n):
         """Bring today's intention back to mind, once, mid-day (v0.87)."""
