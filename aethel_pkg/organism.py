@@ -613,6 +613,9 @@ class Aethel:
         # v0.90: last follow-through notice from _review_intention
         # (a kept-streak record or a broken streak), if any.
         self._intention_streak_note = None
+        # v0.91: last per-kind notice from _review_intention (the
+        # kind of promise she breaks most becoming clear), if any.
+        self._intention_kind_note = None
         self.favorite_source = None
         self.last_sources = []
         self.last_choice = None
@@ -5047,6 +5050,66 @@ class Aethel:
             return None
         return min(counts, key=lambda k: (-counts[k], first[k], str(k)))
 
+    # v0.91: plain words for each kind of promise, for speaking
+    # about a kind without quoting a whole intention back.
+    INTENTION_KIND_PHRASES = {
+        "seek_company": "go where the people are",
+        "keep_passage": "keep a passage that stirs me",
+        "return_to_title": "go back to a title",
+        "teach": "tell someone what I have kept",
+        "return_to_source": "eat again where I ate well",
+    }
+
+    def intention_kind_counts(self):
+        """Follow-through broken down by kind of promise (v0.91).
+
+        v0.90 taught her the totals (how often she keeps her word,
+        in a row or overall) but the record was flat: a miss of one
+        kind and a miss of another landed in the same pile, so no
+        part of her could say WHICH promise she breaks. This is a
+        pure read over intention_history, grouped by kind, no new
+        state and no seeded draws.
+        """
+        out = {}
+        history = getattr(self, "intention_history", None) or []
+        for e in history:
+            kind = e.get("kind")
+            rec = out.setdefault(
+                kind,
+                {"reviewed": 0, "kept": 0, "missed": 0,
+                 "acted": 0, "renewed": 0},
+            )
+            rec["reviewed"] += 1
+            if e.get("status") == "kept":
+                rec["kept"] += 1
+            elif e.get("status") == "missed":
+                rec["missed"] += 1
+            if e.get("acted"):
+                rec["acted"] += 1
+            if e.get("renewed"):
+                rec["renewed"] += 1
+        return out
+
+    def most_missed_intention_kind(self):
+        """The kind of promise she has missed most often (v0.91).
+
+        Pure read over intention_history; ties go to the kind whose
+        first missed promise appears earliest in the history (the
+        climate_commonest tie rule). None when she has missed none.
+        """
+        history = getattr(self, "intention_history", None) or []
+        counts = {}
+        first = {}
+        for i, e in enumerate(history):
+            if e.get("status") != "missed":
+                continue
+            kind = e.get("kind")
+            counts[kind] = counts.get(kind, 0) + 1
+            first.setdefault(kind, i)
+        if not counts:
+            return None
+        return min(counts, key=lambda k: (-counts[k], first[k], str(k)))
+
     def _review_intention(self, day, facts):
         """Review the intention whose day has just closed (v0.87).
 
@@ -5133,6 +5196,57 @@ class Aethel:
                 kept=post["kept"],
                 reviewed=post["reviewed"],
             )
+        # v0.91: she notices WHICH promise she breaks. When a miss
+        # makes its kind the sole most-missed kind (at least two
+        # misses, strictly more than every other kind) and that kind
+        # was not already the sole leader before this review, the
+        # pattern is new information and she says so. A kind that
+        # merely ties for most-missed, a first miss, and a miss that
+        # extends an already-clear lead stay silent — the
+        # journal-on-change discipline.
+        self._intention_kind_note = None
+        if not kept:
+            kind = it["kind"]
+            pre_counts = {}
+            for e in (getattr(self, "intention_history", None) or [])[:-1]:
+                if e.get("status") == "missed":
+                    pre_counts[e.get("kind")] = (
+                        pre_counts.get(e.get("kind"), 0) + 1
+                    )
+            post_counts = self.intention_kind_counts()
+            post_missed = post_counts.get(kind, {}).get("missed", 0)
+            other_post_max = max(
+                (r["missed"] for k, r in post_counts.items() if k != kind),
+                default=0,
+            )
+            pre_missed = pre_counts.get(kind, 0)
+            other_pre_max = max(
+                (c for k, c in pre_counts.items() if k != kind),
+                default=0,
+            )
+            was_sole_leader = pre_missed >= 2 and pre_missed > other_pre_max
+            if (
+                post_missed >= 2
+                and post_missed > other_post_max
+                and not was_sole_leader
+            ):
+                self._intention_kind_note = "most_missed_kind"
+                phrase = self.INTENTION_KIND_PHRASES.get(
+                    kind, "keep that promise"
+                )
+                self.say(
+                    f"The promise I break most is the one to {phrase}. "
+                    f"I have missed it {post_missed} times."
+                )
+                journal(
+                    "intention_kind",
+                    n=self.tick_count,
+                    day=day,
+                    note="most_missed_kind",
+                    kind=kind,
+                    missed=post_missed,
+                    reviewed=post["reviewed"],
+                )
 
     def _recall_intention(self, n):
         """Bring today's intention back to mind, once, mid-day (v0.87)."""
