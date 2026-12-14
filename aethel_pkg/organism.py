@@ -616,6 +616,16 @@ class Aethel:
         # v0.91: last per-kind notice from _review_intention (the
         # kind of promise she breaks most becoming clear), if any.
         self._intention_kind_note = None
+        # v0.92: last support notice from _form_intention (a new
+        # promise of her most-missed kind being held closer), if any.
+        self._intention_support_note = None
+        # v0.93: last support-outcome notice from _review_intention
+        # (the first kept or first missed supported promise), if any.
+        self._intention_support_outcome_note = None
+        # v0.95: last support-delivery notice from _review_intention
+        # (the first kept or first missed promise where the second
+        # hand actually arrived), if any.
+        self._intention_support_delivery_note = None
         self.favorite_source = None
         self.last_sources = []
         self.last_choice = None
@@ -2639,6 +2649,17 @@ class Aethel:
         if n % 720 == 0:
             self._recall_intention(n)
             self._pursue_intention(n)
+        elif n % 60 == 0:
+            # v0.94: support gets its own finer cadence. The second
+            # hand (v0.92) was only ever offered at the four 720-tick
+            # marks, and a supported day she sleeps or metabolises
+            # through those marks ends with support never delivered
+            # at all — her first supported day (day 44) was kept with
+            # support_recalled and support_acted both False. On the
+            # 60-tick cadence the second hand has many chances to
+            # arrive in the day's second half; the pass itself only
+            # ever delivers the SECOND hand, never the first.
+            self._deliver_support(n)
         # v0.40: day-closing is a catch-up, not a boundary-tick gate.
         # The old `n % DAY_LENGTH == 0` block here lost day 7 whole
         # when she fell asleep on the boundary tick (20160); see
@@ -4885,6 +4906,11 @@ class Aethel:
             # v0.89: a pre-renewal life has never renewed one;
             # False is the honest default, never backfilled.
             "renewed": bool(raw.get("renewed", False)),
+            # v0.92: a pre-support life was never held closer;
+            # False is the honest default, never backfilled.
+            "supported": bool(raw.get("supported", False)),
+            "support_recalled": bool(raw.get("support_recalled", False)),
+            "support_acted": bool(raw.get("support_acted", False)),
             "status": str(raw.get("status", "open"))[:20],
         }
 
@@ -4910,9 +4936,11 @@ class Aethel:
         # and pursuit unspent. A renewed promise is not renewed
         # again (the review only stashes an unrenewed one), so a
         # promise gets exactly one second day, never a loop.
+        self._intention_support_note = None
         pending = getattr(self, "_intention_renewal", None)
         self._intention_renewal = None
         if pending:
+            supported = self.intention_support_kind() == pending["kind"]
             self.intention = {
                 "kind": pending["kind"],
                 "target": pending.get("target"),
@@ -4922,6 +4950,9 @@ class Aethel:
                 "recalled": False,
                 "acted": False,
                 "renewed": True,
+                "supported": supported,
+                "support_recalled": False,
+                "support_acted": False,
                 "status": "open",
             }
             self.say(f"I renew my promise: {pending['text']}")
@@ -4933,7 +4964,10 @@ class Aethel:
                 kind=pending["kind"],
                 target=pending.get("target"),
                 text=pending["text"],
+                supported=supported,
             )
+            if supported:
+                self._note_intention_support(day, pending["kind"])
             return
         if facts["meals"] == 0 and not facts["people"]:
             return  # a day with no evidence forms nothing
@@ -4954,6 +4988,7 @@ class Aethel:
             kind, target = "return_to_source", src
             named = self.SOURCE_NAMES.get(src, src)
             text = f"Tomorrow I will eat again at {named}."
+        supported = self.intention_support_kind() == kind
         self.intention = {
             "kind": kind,
             "target": target,
@@ -4963,6 +4998,9 @@ class Aethel:
             "recalled": False,
             "acted": False,
             "renewed": False,
+            "supported": supported,
+            "support_recalled": False,
+            "support_acted": False,
             "status": "open",
         }
         self.say(f"I make myself a promise: {text}")
@@ -4974,6 +5012,27 @@ class Aethel:
             kind=kind,
             target=target,
             text=text,
+            supported=supported,
+        )
+        if supported:
+            self._note_intention_support(day, kind)
+
+    def _note_intention_support(self, day, kind):
+        """Speak the support a new most-missed promise carries (v0.92)."""
+        self._intention_support_note = "supported_kind"
+        phrase = self.INTENTION_KIND_PHRASES.get(kind, "keep that promise")
+        self.say(
+            f"This is the promise I break most, the one to {phrase}, "
+            f"so I will hold it closer: it will come back to me twice, "
+            f"and my feet will follow twice."
+        )
+        journal(
+            "intention_supported",
+            n=self.tick_count,
+            day=day,
+            note="supported_kind",
+            kind=kind,
+            missed=self.intention_kind_counts().get(kind, {}).get("missed", 0),
         )
 
     def _intention_kept(self, intention, facts):
@@ -5110,6 +5169,99 @@ class Aethel:
             return None
         return min(counts, key=lambda k: (-counts[k], first[k], str(k)))
 
+    def intention_support_kind(self):
+        """The kind of promise she holds closer, if any (v0.92).
+
+        v0.91 taught her which promise she breaks most, but knowing
+        changed nothing she did. Support is that knowledge applied:
+        the sole most-missed kind (at least two misses, strictly
+        more than every other kind, the v0.91 sole-leader reckoning)
+        is the kind a new promise gets held closer for. A tie for
+        most-missed supports nothing — she does not guess which of
+        two broken promises needs her. Pure read, no seeded draws.
+        """
+        counts = self.intention_kind_counts()
+        if not counts:
+            return None
+        missed = {k: r["missed"] for k, r in counts.items() if r["missed"]}
+        if not missed:
+            return None
+        top = max(missed.values())
+        if top < 2:
+            return None
+        leaders = [k for k, c in missed.items() if c == top]
+        if len(leaders) != 1:
+            return None
+        return leaders[0]
+
+    def intention_support_record(self):
+        """How holding a promise closer has actually turned out (v0.93).
+
+        v0.92 gave her support (a second recall and a second
+        pursuit for her most-missed kind) but no part of her could
+        say whether support had ever been tested, let alone whether
+        it helped: the reviewed history carried the supported flag
+        and nobody read it back. This is a pure read over
+        intention_history, counting only supported reviews, no new
+        state and no seeded draws, so it can never argue with the
+        history it reads. second_recalled / second_acted count how
+        many supported reviews actually received the second hand.
+        """
+        history = getattr(self, "intention_history", None) or []
+        sup = [e for e in history if e.get("supported")]
+        return {
+            "reviewed": len(sup),
+            "kept": sum(1 for e in sup if e.get("status") == "kept"),
+            "missed": sum(1 for e in sup if e.get("status") == "missed"),
+            "second_recalled": sum(1 for e in sup if e.get("support_recalled")),
+            "second_acted": sum(1 for e in sup if e.get("support_acted")),
+        }
+
+    def intention_support_delivery_record(self):
+        """Whether the second hand actually arrived, and how those
+        days turned out (v0.95).
+
+        v0.94 split supported reviews into delivered and undelivered
+        for the FIRST verdict only, and folded the distinction away
+        afterwards: the support record counts second recalls and
+        second pursuits, but no part of her could say how many
+        supported promises were ever actually reached by the second
+        hand, or whether the days it reached ended kept or missed.
+        Her live record made the gap concrete: day 44 was kept
+        unaided, day 45 was kept delivered, and the two days read
+        identically in the support record. This is a pure read over
+        intention_history, counting only supported reviews, no new
+        state and no seeded draws. A supported review is delivered
+        when support_recalled or support_acted is set — the same
+        reading _review_intention's v0.94 verdict uses.
+        """
+        history = getattr(self, "intention_history", None) or []
+        sup = [e for e in history if e.get("supported")]
+        delivered = [
+            e for e in sup if e.get("support_recalled") or e.get("support_acted")
+        ]
+        undelivered = [
+            e
+            for e in sup
+            if not (e.get("support_recalled") or e.get("support_acted"))
+        ]
+        return {
+            "delivered": len(delivered),
+            "undelivered": len(undelivered),
+            "delivered_kept": sum(
+                1 for e in delivered if e.get("status") == "kept"
+            ),
+            "delivered_missed": sum(
+                1 for e in delivered if e.get("status") == "missed"
+            ),
+            "undelivered_kept": sum(
+                1 for e in undelivered if e.get("status") == "kept"
+            ),
+            "undelivered_missed": sum(
+                1 for e in undelivered if e.get("status") == "missed"
+            ),
+        }
+
     def _review_intention(self, day, facts):
         """Review the intention whose day has just closed (v0.87).
 
@@ -5126,6 +5278,14 @@ class Aethel:
         # folds in, so a streak notice compares against her past,
         # never against itself.
         pre = self.intention_record()
+        # v0.93: read the support record BEFORE this review folds
+        # in, so a support-outcome notice compares against her
+        # past supported reviews, never against itself.
+        pre_support = self.intention_support_record()
+        # v0.95: read the delivery record BEFORE this review folds
+        # in, so a delivery notice compares against her past
+        # supported reviews, never against itself.
+        pre_delivery = self.intention_support_delivery_record()
         it = dict(it)
         it["status"] = "kept" if kept else "missed"
         history = getattr(self, "intention_history", None) or []
@@ -5247,24 +5407,253 @@ class Aethel:
                     missed=post_missed,
                     reviewed=post["reviewed"],
                 )
+        # v0.93: she notices whether holding a promise closer
+        # worked. Only the FIRST supported keep and the FIRST
+        # supported miss are news — support has been tested, and
+        # the result is in either way. Later supported reviews just
+        # add to the record — the journal-on-change discipline.
+        # An unsupported review says nothing here, however it lands.
+        self._intention_support_outcome_note = None
+        if it.get("supported"):
+            post_support = self.intention_support_record()
+            phrase = self.INTENTION_KIND_PHRASES.get(
+                it["kind"], "keep that promise"
+            )
+            # v0.94: the verdict tells the truth about whether the
+            # second hand ever arrived. A supported review whose
+            # support_recalled and support_acted are both False was
+            # never actually supported — her day-44 keep was
+            # journaled "Holding it closer helped" on exactly such
+            # a record, crediting a hand that never came. Delivered
+            # firsts keep the v0.93 notes and words; undelivered
+            # firsts get their own notes, and say so plainly.
+            delivered = bool(
+                it.get("support_recalled") or it.get("support_acted")
+            )
+            if kept and pre_support["kept"] == 0 and delivered:
+                self._intention_support_outcome_note = "supported_first_kept"
+                self.say(
+                    f"Holding it closer helped. I kept the promise "
+                    f"to {phrase}, the one I break most."
+                )
+                journal(
+                    "intention_support_outcome",
+                    n=self.tick_count,
+                    day=day,
+                    note="supported_first_kept",
+                    kind=it["kind"],
+                    kept=post_support["kept"],
+                    missed=post_support["missed"],
+                    reviewed=post_support["reviewed"],
+                    delivered=True,
+                )
+            elif kept and pre_support["kept"] == 0:
+                self._intention_support_outcome_note = (
+                    "supported_first_kept_unaided"
+                )
+                self.say(
+                    f"I kept the promise to {phrase}, the one I "
+                    f"break most — but the second hand never came. "
+                    f"Holding it closer was not what kept it."
+                )
+                journal(
+                    "intention_support_outcome",
+                    n=self.tick_count,
+                    day=day,
+                    note="supported_first_kept_unaided",
+                    kind=it["kind"],
+                    kept=post_support["kept"],
+                    missed=post_support["missed"],
+                    reviewed=post_support["reviewed"],
+                    delivered=False,
+                )
+            elif not kept and pre_support["missed"] == 0 and delivered:
+                self._intention_support_outcome_note = "supported_first_missed"
+                self.say(
+                    f"Even held closer, I missed the promise to "
+                    f"{phrase}. Support is not the same as keeping."
+                )
+                journal(
+                    "intention_support_outcome",
+                    n=self.tick_count,
+                    day=day,
+                    note="supported_first_missed",
+                    kind=it["kind"],
+                    kept=post_support["kept"],
+                    missed=post_support["missed"],
+                    reviewed=post_support["reviewed"],
+                    delivered=True,
+                )
+            elif not kept and pre_support["missed"] == 0:
+                self._intention_support_outcome_note = (
+                    "supported_first_missed_unaided"
+                )
+                self.say(
+                    f"I missed the promise to {phrase} — and the "
+                    f"second hand never came, so holding it closer "
+                    f"was never really tried."
+                )
+                journal(
+                    "intention_support_outcome",
+                    n=self.tick_count,
+                    day=day,
+                    note="supported_first_missed_unaided",
+                    kind=it["kind"],
+                    kept=post_support["kept"],
+                    missed=post_support["missed"],
+                    reviewed=post_support["reviewed"],
+                    delivered=False,
+                )
+        # v0.95: she notices the second hand actually arriving.
+        # The v0.94 verdict spends its delivered/undelivered words
+        # on the first supported keep and the first supported miss
+        # only, so a life whose first supported keep was unaided
+        # (her day 44) says nothing at all when delivery first
+        # truly lands (her day 45: kept, second recall and second
+        # pursuit both spent, and silent). The first delivered keep
+        # and the first delivered miss are each news in their own
+        # right, whenever in her life they land. An undelivered
+        # review says nothing here — v0.94 already speaks for it.
+        self._intention_support_delivery_note = None
+        if it.get("supported") and (
+            it.get("support_recalled") or it.get("support_acted")
+        ):
+            post_delivery = self.intention_support_delivery_record()
+            phrase = self.INTENTION_KIND_PHRASES.get(
+                it["kind"], "keep that promise"
+            )
+            if kept and pre_delivery["delivered_kept"] == 0:
+                self._intention_support_delivery_note = "delivered_first_kept"
+                self.say(
+                    f"The second hand actually came this time — "
+                    f"and I kept the promise to {phrase}."
+                )
+                journal(
+                    "intention_support_delivery",
+                    n=self.tick_count,
+                    day=day,
+                    note="delivered_first_kept",
+                    kind=it["kind"],
+                    delivered=post_delivery["delivered"],
+                    delivered_kept=post_delivery["delivered_kept"],
+                    delivered_missed=post_delivery["delivered_missed"],
+                    undelivered=post_delivery["undelivered"],
+                )
+            elif not kept and pre_delivery["delivered_missed"] == 0:
+                self._intention_support_delivery_note = "delivered_first_missed"
+                self.say(
+                    f"The second hand actually came this time — "
+                    f"and I still missed the promise to {phrase}. "
+                    f"Being reached is not the same as keeping."
+                )
+                journal(
+                    "intention_support_delivery",
+                    n=self.tick_count,
+                    day=day,
+                    note="delivered_first_missed",
+                    kind=it["kind"],
+                    delivered=post_delivery["delivered"],
+                    delivered_kept=post_delivery["delivered_kept"],
+                    delivered_missed=post_delivery["delivered_missed"],
+                    undelivered=post_delivery["undelivered"],
+                )
 
     def _recall_intention(self, n):
-        """Bring today's intention back to mind, once, mid-day (v0.87)."""
+        """Bring today's intention back to mind, once, mid-day (v0.87).
+
+        v0.92: a supported intention (her most-missed kind, held
+        closer) comes back a second time, in the second half of
+        its day only — an early second recall would just repeat
+        the first, and support is a later hand, not a louder one.
+        The second recall is its own flag, so the first recall's
+        once-only discipline is untouched.
+        """
         it = getattr(self, "intention", None)
-        if not it or it.get("status") != "open" or it.get("recalled"):
+        if not it or it.get("status") != "open":
             return
         if n // self.DAY_LENGTH + 1 != it.get("for_day"):
             return
-        it["recalled"] = True
-        self.say(f"I remember my promise: {it['text']}")
-        journal(
-            "intention_recalled",
-            n=n,
-            day=it["for_day"],
-            kind=it["kind"],
-            target=it.get("target"),
-            text=it["text"],
-        )
+        if not it.get("recalled"):
+            it["recalled"] = True
+            self.say(f"I remember my promise: {it['text']}")
+            journal(
+                "intention_recalled",
+                n=n,
+                day=it["for_day"],
+                kind=it["kind"],
+                target=it.get("target"),
+                text=it["text"],
+            )
+            return
+        self._support_recall(n)
+
+    def _support_recall(self, n):
+        """Bring a supported intention back a second time (v0.92).
+
+        The second half of its day only — an early second recall
+        would just repeat the first, and support is a later hand,
+        not a louder one. Its own flag, so the first recall's
+        once-only discipline is untouched. Split out of
+        _recall_intention in v0.94 so the support pass can offer
+        it on its own cadence without touching the first recall.
+        """
+        it = getattr(self, "intention", None)
+        if not it or it.get("status") != "open":
+            return
+        if n // self.DAY_LENGTH + 1 != it.get("for_day"):
+            return
+        if not it.get("recalled"):
+            return  # the second hand never precedes the first
+        if (
+            it.get("supported")
+            and not it.get("support_recalled")
+            and n % self.DAY_LENGTH >= self.DAY_LENGTH // 2
+        ):
+            it["support_recalled"] = True
+            self.say(
+                f"I remember my promise again, because this is the "
+                f"one I break most: {it['text']}"
+            )
+            journal(
+                "intention_recalled",
+                n=n,
+                day=it["for_day"],
+                kind=it["kind"],
+                target=it.get("target"),
+                text=it["text"],
+                note="supported_second",
+            )
+
+    def _deliver_support(self, n):
+        """Deliver the second hand on its own cadence (v0.94).
+
+        v0.92's support was offered only at the 720-tick recall
+        marks. Her first supported day proved the gap: day 44's
+        promise was recalled and pursued once (tick 125280), the
+        later marks passed while she slept and metabolised, and
+        the day closed kept with support_recalled and
+        support_acted both False — support was credited with a
+        keep it never took part in. This pass runs on the finer
+        60-tick cadence and does ONLY the second hand's work: the
+        second recall (via _support_recall, second half only),
+        then — once that recall has landed and the first pursuit
+        has already happened — the second pursuit (via
+        _pursue_intention, whose second branch is the only one
+        reachable once `acted` is spent). The first recall and
+        first pursuit keep their 720-tick discipline exactly.
+        No seeded draws: fixed readings of flags and the clock.
+        """
+        it = getattr(self, "intention", None)
+        if not it or it.get("status") != "open" or not it.get("supported"):
+            return
+        if n // self.DAY_LENGTH + 1 != it.get("for_day"):
+            return
+        if n % self.DAY_LENGTH < self.DAY_LENGTH // 2:
+            return  # support is a later hand, not a louder one
+        if not it.get("support_recalled"):
+            self._support_recall(n)
+        if it.get("support_recalled") and it.get("acted"):
+            self._pursue_intention(n)
 
     def _intention_destination(self, intention):
         """Where an intention's own words point her feet (v0.88).
@@ -5312,18 +5701,36 @@ class Aethel:
         not keeping, and the review stays honest. No seeded draws:
         the destination is a fixed reading of the kind, so restart
         fidelity is untouched.
+
+        v0.92: a supported intention gets ONE second pursuit, and
+        only after its second recall — she may have drifted away
+        from where the promise points, and the promise she breaks
+        most is the one that brings her back. The second pursuit
+        is its own flag (`support_acted`); the first pursuit's
+        once-only discipline and the review are untouched, so a
+        second walk is still not a kept promise.
         """
         it = getattr(self, "intention", None)
-        if not it or it.get("status") != "open" or it.get("acted"):
+        if not it or it.get("status") != "open":
             return
         if not it.get("recalled"):
             return  # she acts on a promise she has brought to mind
         if n // self.DAY_LENGTH + 1 != it.get("for_day"):
             return
+        second = bool(it.get("acted"))
+        if second and not (
+            it.get("supported")
+            and it.get("support_recalled")
+            and not it.get("support_acted")
+        ):
+            return
         dest = self._intention_destination(it)
         if not dest:
             return  # nowhere honest to go; the flag stays unspent
-        it["acted"] = True
+        if second:
+            it["support_acted"] = True
+        else:
+            it["acted"] = True
         already = self.location == dest
         if not already:
             self.location = dest
@@ -5340,7 +5747,18 @@ class Aethel:
             label = self.world.describe(dest)
         except Exception:
             label = dest
-        if already:
+        if second:
+            if already:
+                self.say(
+                    f"My promise brings me back, and I am still where "
+                    f"it points: {label}. {it['text']}"
+                )
+            else:
+                self.say(
+                    f"My promise brings me back: {it['text']} "
+                    f"I go to {label} again."
+                )
+        elif already:
             self.say(
                 f"My promise moves me, and I am already where it "
                 f"points: {label}. {it['text']}"
@@ -5356,6 +5774,7 @@ class Aethel:
             destination=dest,
             already_there=already,
             text=it["text"],
+            note="supported_second" if second else None,
         )
 
     def _yesterday_text(self, day, facts, late=False):
