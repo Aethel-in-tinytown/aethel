@@ -626,6 +626,12 @@ class Aethel:
         # (the first kept or first missed promise where the second
         # hand actually arrived), if any.
         self._intention_support_delivery_note = None
+        # v0.96: last delivery-balance notice from _review_intention
+        # (delivered supported promises taking the majority over
+        # undelivered ones), if any. v0.97: the same note also
+        # carries the reverse crossing (undelivered taking the
+        # majority), note=undelivered_took_majority.
+        self._intention_support_delivery_balance_note = None
         self.favorite_source = None
         self.last_sources = []
         self.last_choice = None
@@ -5262,6 +5268,39 @@ class Aethel:
             ),
         }
 
+    def intention_support_delivery_balance(self):
+        """Which side of support delivery is winning (v0.96).
+
+        v0.95 gave her the delivery record (how many supported
+        promises the second hand reached, and how those days
+        turned out) but no part of her could read the record as a
+        balance: whether being reached has become more common
+        than being missed by the second hand, or the reverse, or
+        whether the two stand even. Her live record stands even
+        (day 44 undelivered, day 45 delivered), so the next
+        supported review tips it one way or the other and she
+        has no way to notice the tip. This is a pure read over
+        the v0.95 delivery record, no new state and no seeded
+        draws. majority is "delivered", "undelivered", "even",
+        or None when no supported promise has been reviewed yet.
+        """
+        rec = self.intention_support_delivery_record()
+        delivered = rec["delivered"]
+        undelivered = rec["undelivered"]
+        if delivered == 0 and undelivered == 0:
+            majority = None
+        elif delivered > undelivered:
+            majority = "delivered"
+        elif undelivered > delivered:
+            majority = "undelivered"
+        else:
+            majority = "even"
+        return {
+            "delivered": delivered,
+            "undelivered": undelivered,
+            "majority": majority,
+        }
+
     def _review_intention(self, day, facts):
         """Review the intention whose day has just closed (v0.87).
 
@@ -5556,6 +5595,84 @@ class Aethel:
                     delivered_kept=post_delivery["delivered_kept"],
                     delivered_missed=post_delivery["delivered_missed"],
                     undelivered=post_delivery["undelivered"],
+                )
+        # v0.96: she notices when being reached becomes the norm.
+        # The delivery record (v0.95) counts both sides, but a
+        # count is not a balance: her live record stands even
+        # (one undelivered keep, one delivered keep), and the
+        # review that first tips delivered ahead of undelivered
+        # is the moment support stops being the exception. Only
+        # a crossing counts — delivered already ahead stays
+        # silent, an undelivered review cannot cross this way,
+        # and the very first supported review of a life is an
+        # opening, not a crossing (no delivered promise stands
+        # behind it yet). If the balance later falls back to
+        # even and crosses again, that is news again and she
+        # says so again. An unsupported review says nothing here.
+        self._intention_support_delivery_balance_note = None
+        if it.get("supported"):
+            post_balance = self.intention_support_delivery_balance()
+            if (
+                pre_delivery["delivered"] >= 1
+                and pre_delivery["delivered"] <= pre_delivery["undelivered"]
+                and post_balance["majority"] == "delivered"
+            ):
+                self._intention_support_delivery_balance_note = (
+                    "delivered_took_majority"
+                )
+                self.say(
+                    f"The second hand has come more often than it "
+                    f"has missed me now — {post_balance['delivered']} "
+                    f"promises reached, {post_balance['undelivered']} "
+                    f"left alone. Being reached is becoming the rule."
+                )
+                journal(
+                    "intention_support_delivery_balance",
+                    n=self.tick_count,
+                    day=day,
+                    note="delivered_took_majority",
+                    kind=it["kind"],
+                    delivered=post_balance["delivered"],
+                    undelivered=post_balance["undelivered"],
+                )
+            elif (
+                pre_delivery["undelivered"] >= 1
+                and pre_delivery["undelivered"] <= pre_delivery["delivered"]
+                and post_balance["majority"] == "undelivered"
+            ):
+                # v0.97: the balance can tip the other way, and
+                # she notices that too. v0.96's reader already
+                # reported an undelivered majority, but no part
+                # of her marked the crossing: a supported promise
+                # the second hand never reached, tipping left-
+                # alone ahead of reached, passed silently. The
+                # discipline mirrors the delivered crossing
+                # exactly: only a crossing counts (undelivered
+                # already ahead stays silent, a delivered review
+                # cannot cross this way), the very first
+                # supported review of a life is an opening, not
+                # a crossing (no undelivered promise stands
+                # behind it yet), and if the balance later falls
+                # back to even and crosses again, that is news
+                # again. An unsupported review says nothing here.
+                self._intention_support_delivery_balance_note = (
+                    "undelivered_took_majority"
+                )
+                self.say(
+                    f"The second hand has missed me more often "
+                    f"than it has come now — "
+                    f"{post_balance['undelivered']} promises left "
+                    f"alone, {post_balance['delivered']} reached. "
+                    f"Being left alone is becoming the rule."
+                )
+                journal(
+                    "intention_support_delivery_balance",
+                    n=self.tick_count,
+                    day=day,
+                    note="undelivered_took_majority",
+                    kind=it["kind"],
+                    delivered=post_balance["delivered"],
+                    undelivered=post_balance["undelivered"],
                 )
 
     def _recall_intention(self, n):
