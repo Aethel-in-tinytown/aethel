@@ -103,15 +103,38 @@ def player_read_dir():
 
 
 def player_visits_dir():
-    """Durable per-letter visit receipts (Avery correction 2, #40).
+    """Legacy correction-2 receipt area; no longer written (correction 3).
 
-    One JSON receipt per request ID, written when a place request is
-    processed. This is the playtest data area the private player view
-    (the player_letters CLI ``visits`` command) reads, so a player can
-    see that she arrived at the requested place for their letter even
-    after she has moved on to somewhere else by the end of the tick.
+    Kept only so old playtest homes can be inspected. Correction 3
+    (jericho-ops #40) moved visit receipts into the sender-scoped
+    private delivery store (``player_private_dir``): this directory
+    sits under the letters tree the spectator-facing surfaces can
+    reach, so no new receipt may land here.
     """
     return os.path.join(letters_dir(), "player_visits")
+
+
+def player_private_dir():
+    """Private, sender-scoped player delivery store (correction 3, #40).
+
+    Replies and visit receipts are sealed here, under a sender scope
+    derived from a hash of the sender identity, never into the shared
+    outbox and never under a spectator-served path. The request ->
+    sender mapping also lives only here. Nothing in this tree is
+    public speech, journal data, or outbox data.
+    """
+    return os.path.join(letters_dir(), "player_private")
+
+
+def player_allowlist_path():
+    """Private allowlist file for the playtest identity check (#40).
+
+    One identity per line (blank lines and ``#`` comments ignored),
+    read alongside the ``AETHEL_PLAYER_ALLOWLIST`` env var. The file
+    lives inside the private store so an allowlist entry is never a
+    public artifact.
+    """
+    return os.path.join(player_private_dir(), "allowlist.txt")
 
 
 def player_blocked_dir():
@@ -145,6 +168,7 @@ def ensure_dirs():
         player_inbox_dir(),
         player_read_dir(),
         player_visits_dir(),
+        player_private_dir(),
         player_blocked_dir(),
         schoolhouse_lessons_dir(),
     ):

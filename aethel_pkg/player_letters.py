@@ -13,10 +13,11 @@ building a parallel one:
   Donald-model, so player letters deliberately do NOT land there.
   They wait in `config.player_inbox_dir()` (a sibling under the same
   letters tree) until `process_player_letters` reads them.
-- Replies: sealed into `config.outbox_dir()` in exactly the file
-  format `Aethel.express()` writes (same header, same tick-prefixed
-  name, kind "reply"), so the existing postbox delivery picks them up
-  with no new plumbing.
+- Replies: sealed into the sender-scoped PRIVATE delivery store
+  (`config.player_private_dir()`, Avery correction 3), never into
+  the shared outbox. The base API documents spectator access to
+  journal/outbox data, so a sender field there was never access
+  control; delivery had to leave those surfaces entirely.
 - Filter: follows the `forage.NEWS_BLOCKLIST` pattern — a named
   blocklist constant, the text lowered into one blob, membership
   tested against it. Where the news check is a plain substring test,
@@ -41,19 +42,48 @@ building a parallel one:
   request ID. That ID is threaded through processing so the journal
   visit/deferral rows, the sealed reply, and the durable visit
   receipt are all keyed by it, not just by sender/tick/destination.
-  The receipt lives in `config.player_visits_dir()` (one JSON file
-  per request ID) and is the arrival record the private player view
-  reads: it records that she arrived at the requested place for
-  that letter, so the arrival stays visible after she has moved on
-  by the end of the tick. A deferred visit's receipt records
-  `arrived: false` and the same "haven't gone" wording as the
-  reply; it never claims an arrival that did not happen.
+  A deferred visit's receipt records `arrived: false` and the same
+  "haven't gone" wording as the reply; it never claims an arrival
+  that did not happen.
+- Private delivery (Avery correction 3, 2026-12-17, jericho-ops
+  #40): request IDs are OPAQUE (`req_` + a SHA-256 token over the
+  sender, text and submission stamp; no sender name, no readable
+  timestamp in any filename). The request -> sender mapping lives
+  only in the private store. Replies and visit receipts are sealed
+  in `config.player_private_dir()` under a sender scope (a hash of
+  the sender identity, so even the directory name names nobody),
+  not in the shared outbox and not under any spectator-served path.
+  Her `outbox_count` / `initiation_log` never count or reference a
+  player reply. Journal rows for player letters carry only the
+  opaque request ID plus status/category/destination: no visitor
+  text, no sender name, no reply text, and her `say()` lines for
+  player letters are sender-free for the same reason (say() is
+  journaled public speech). Blocked records keep category/chars
+  only, no sender, no text.
+- Identity and allowlist (correction 3): reading a sender's replies
+  or receipts goes through the delivery API in this module, which
+  requires presenting that sender's identity AND that identity
+  being on the allowlist (`AETHEL_PLAYER_ALLOWLIST` env var,
+  comma-separated, and/or the private allowlist file at
+  `config.player_allowlist_path()`; default empty = nobody may
+  read). A second player's identity, or any non-allowlisted
+  identity, is refused. HONEST LIMIT: this is the playtest-grade
+  local model of a server-side identity check, not production
+  authentication. There is no password, token, or session here;
+  the check models the SHAPE of the server rule (identity +
+  allowlist enforced in the delivery layer, not in CLI parsing)
+  so the private browser and the tests exercise the real gate.
+  Production needs real authenticated server-side identity before
+  any player beyond the local playtest touches this.
 
-Deterministic throughout: no seeded draws, no model calls. The reply
-is composed from fixed templates in her register, so a playtest reads
-the same letter twice and restart fidelity is untouched.
+Deterministic throughout: no seeded draws, no model calls. The
+opaque ID is a hash, not a draw, so no random stream is consumed
+and restart fidelity is untouched. The reply is composed from
+fixed templates in her register, so a playtest reads the same
+letter twice.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -226,27 +256,241 @@ def _clean_sender(sender):
 
 
 # ---------------------------------------------------------------------
-# Visit receipts (Avery correction 2). One durable JSON record per
-# request ID in config.player_visits_dir() — the playtest data area
-# the private player view (player_letters CLI, `visits` command)
-# reads. The visit itself happens during her reading pass and she
-# may have moved on by the end of the tick, so the end-of-tick
-# snapshot cannot prove the arrival; this receipt can, and it stays
-# on disk after she leaves the place. A receipt with arrived=True is
-# written only for a visit that actually occurred; a deferred visit
-# gets arrived=False and the plain haven't-gone wording.
+# Opaque request IDs (Avery correction 3). An ID is `req_` plus a
+# SHA-256 token over sender, text and submission stamp. Why a hash
+# and not a random token: a hash needs no random stream (restart
+# fidelity and the Kevin standard forbid an unnamed draw), it is
+# stable for a given submission so a retry of the SAME submission
+# collides visibly instead of minting a second identity, and it
+# reveals nothing — no sender name, no readable timestamp — in any
+# filename. A same-content resubmission at a different stamp is a
+# new letter and gets a new ID, which is the honest semantics.
+# ---------------------------------------------------------------------
+
+def make_request_id(sender, text, when):
+    """Opaque request ID for one submission (correction 3)."""
+    blob = "\x00".join([_clean_sender(sender), str(text or ""), str(when or "")])
+    return "req_" + hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
+
+
+def _request_stem(request_id):
+    stem = str(request_id or "unknown")
+    if stem.endswith(".json"):
+        stem = stem[: -len(".json")]
+    return re.sub(r"[^A-Za-z0-9._+\-]", "_", stem)
+
+
+# ---------------------------------------------------------------------
+# Private delivery store (Avery correction 3). Everything a player
+# receives lives under config.player_private_dir(), scoped by a
+# hash of the sender identity:
+#
+#   player_private/<scope>/requests/<request_id>.json  (the mapping)
+#   player_private/<scope>/replies/<request_id>.reply.txt
+#   player_private/<scope>/visits/<request_id>.visit.json
+#
+# The scope is a hash so the directory name itself names nobody.
+# The mapping file is the ONLY place request -> sender is recorded;
+# receipts carry no sender field at all. Reads go through the
+# identity + allowlist gate below, enforced HERE in the module, not
+# in CLI parsing, so tests exercise the same gate the CLI uses.
+# This is a playtest model of a server-side check, not production
+# authentication (see the module docstring).
+# ---------------------------------------------------------------------
+
+class DeliveryAccessDenied(PermissionError):
+    """A private-delivery read was refused: no identity, an identity
+    that does not own the requested scope, or a non-allowlisted one."""
+
+
+def sender_scope(sender):
+    """Opaque scope directory name for one sender identity."""
+    return hashlib.sha256(
+        _clean_sender(sender).encode("utf-8")).hexdigest()[:32]
+
+
+def _private_sender_dir(sender):
+    return os.path.join(config.player_private_dir(), sender_scope(sender))
+
+
+def _private_subdir(sender, kind):
+    path = os.path.join(_private_sender_dir(sender), kind)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def player_allowlist():
+    """Allowlisted player identities: env var plus private file.
+
+    `AETHEL_PLAYER_ALLOWLIST` is comma-separated; the private file
+    at config.player_allowlist_path() holds one identity per line.
+    Default (both empty/absent) is an empty allowlist: nobody may
+    read private delivery. Comparison is on the cleaned identity,
+    case-insensitively, because a playtest name is a label.
+    """
+    names = set()
+    for raw in os.environ.get("AETHEL_PLAYER_ALLOWLIST", "").split(","):
+        raw = raw.strip()
+        if raw:
+            names.add(_clean_sender(raw).lower())
+    try:
+        with open(config.player_allowlist_path()) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    names.add(_clean_sender(line).lower())
+    except OSError:
+        pass
+    return names
+
+
+def is_allowlisted(sender):
+    if not sender or not str(sender).strip():
+        return False
+    return _clean_sender(sender).lower() in player_allowlist()
+
+
+def _require_private_access(identity, owner_sender):
+    """Gate one private read. Raises DeliveryAccessDenied.
+
+    Three distinct refusals, one exception type so a caller cannot
+    probe which check failed for someone else's scope: no identity
+    presented, identity is not the scope owner, identity is not on
+    the allowlist.
+    """
+    if not identity or not str(identity).strip():
+        raise DeliveryAccessDenied("no identity presented")
+    if _clean_sender(identity).lower() != _clean_sender(owner_sender).lower():
+        raise DeliveryAccessDenied("identity does not own this delivery scope")
+    if not is_allowlisted(identity):
+        raise DeliveryAccessDenied("identity is not on the allowlist")
+    return _clean_sender(identity)
+
+
+def _record_private_request(sender, request_id, when=None):
+    """Record the request -> sender mapping, private store only."""
+    config.ensure_dirs()
+    path = os.path.join(
+        _private_subdir(sender, "requests"),
+        f"{_request_stem(request_id)}.json",
+    )
+    if not os.path.exists(path):
+        with open(path, "w") as f:
+            json.dump(
+                {"request_id": request_id, "sender": _clean_sender(sender),
+                 "at": when or now_iso()},
+                f, indent=1, sort_keys=True,
+            )
+    return path
+
+
+def _find_request_owner(request_id):
+    """Sender recorded for one request ID, from the private mapping.
+
+    Server-side lookup only: processing and the open-a-reply path
+    use it to find the owning scope. It is never journaled and never
+    written anywhere outside the private store.
+    """
+    root = config.player_private_dir()
+    if not os.path.isdir(root):
+        return None
+    fname = f"{_request_stem(request_id)}.json"
+    for scope in sorted(os.listdir(root)):
+        path = os.path.join(root, scope, "requests", fname)
+        if os.path.isfile(path):
+            try:
+                with open(path) as f:
+                    return json.load(f).get("sender")
+            except Exception:
+                continue
+    return None
+
+
+def _private_reply_path(sender, request_id):
+    return os.path.join(
+        _private_subdir(sender, "replies"),
+        f"{_request_stem(request_id)}.reply.txt",
+    )
+
+
+def list_private_replies(as_identity):
+    """Replies sealed for the presented identity, gate enforced.
+
+    Returns [{"request_id": ..., "file": ..., "body": ...}] sorted
+    by filename. The identity IS the scope: there is no parameter
+    for reading someone else's scope, by construction.
+    """
+    identity = _require_private_access(as_identity, as_identity)
+    replies = []
+    rdir = _private_subdir(identity, "replies")
+    for fname in sorted(os.listdir(rdir)):
+        if not fname.endswith(".reply.txt"):
+            continue
+        with open(os.path.join(rdir, fname)) as f:
+            body = f.read()
+        replies.append({
+            "request_id": fname[: -len(".reply.txt")] + ".json",
+            "file": fname, "body": body,
+        })
+    return replies
+
+
+def read_private_reply(request_id, as_identity):
+    """Open one reply, for its owner only. Returns the reply text.
+
+    The owner is resolved from the private mapping, then the gate
+    checks the presented identity against that owner and the
+    allowlist, so player B presenting their own (even allowlisted)
+    identity for player A's request ID is refused, and a request
+    with no mapping is refused the same way.
+    """
+    owner = _find_request_owner(request_id)
+    if owner is None:
+        raise DeliveryAccessDenied("no such private delivery")
+    identity = _require_private_access(as_identity, owner)
+    path = _private_reply_path(identity, request_id)
+    if not os.path.isfile(path):
+        raise DeliveryAccessDenied("no such private delivery")
+    with open(path) as f:
+        return f.read()
+
+
+# ---------------------------------------------------------------------
+# Visit receipts (Avery correction 2, moved private by correction
+# 3). One durable JSON record per request ID, in the sender's
+# private visits area — NOT config.player_visits_dir(), which sits
+# on a spectator-reachable tree. The visit itself happens during
+# her reading pass and she may have moved on by the end of the
+# tick, so the end-of-tick snapshot cannot prove the arrival; this
+# receipt can. A receipt with arrived=True is written only for a
+# visit that actually occurred; a deferred visit gets
+# arrived=False and the plain haven't-gone wording. The receipt
+# carries no sender field: its scope directory is the ownership,
+# and the private mapping holds the name.
 # ---------------------------------------------------------------------
 
 DEFERRED_WORDING = "I haven't gone."
 
 
-def visit_receipt_path(request_id):
-    """Path of the visit receipt keyed by one letter's request ID."""
-    stem = str(request_id or "unknown")
-    if stem.endswith(".json"):
-        stem = stem[: -len(".json")]
-    stem = re.sub(r"[^A-Za-z0-9._+\-]", "_", stem)
-    return os.path.join(config.player_visits_dir(), f"{stem}.visit.json")
+def visit_receipt_path(request_id, sender=None):
+    """Path of the visit receipt keyed by one letter's request ID.
+
+    With a sender, the sender-scoped private path. Without one, the
+    private tree is searched for the receipt (server-side lookup);
+    an unknown ID resolves under the private root, never under the
+    old public player_visits_dir().
+    """
+    stem = _request_stem(request_id)
+    if sender:
+        return os.path.join(
+            _private_subdir(sender, "visits"), f"{stem}.visit.json")
+    root = config.player_private_dir()
+    if os.path.isdir(root):
+        for scope in sorted(os.listdir(root)):
+            path = os.path.join(root, scope, "visits", f"{stem}.visit.json")
+            if os.path.isfile(path):
+                return path
+    return os.path.join(root, f"{stem}.visit.json")
 
 
 def _receipt_message(status, place_label):
@@ -265,12 +509,32 @@ def _receipt_message(status, place_label):
 
 def _write_visit_receipt(request_id, sender, dest, place_label, n,
                          status, reply_file=None, emit_journal=True):
-    """Write (or update) the visit receipt for one request ID."""
+    """Write (or update) the private visit receipt for one request ID.
+
+    Idempotent for an arrived receipt: a replayed processing pass
+    must not downgrade or duplicate an arrival already recorded, so
+    an existing arrived receipt is returned untouched.
+    """
     config.ensure_dirs()
+    _record_private_request(sender, request_id)
     arrived = status in ("visited", "already_there")
+    path = visit_receipt_path(request_id, sender)
+    if os.path.exists(path):
+        try:
+            with open(path) as f:
+                existing = json.load(f)
+            if existing.get("arrived") and not (
+                    reply_file and not existing.get("reply_file")):
+                return path
+            if existing.get("arrived"):
+                existing["reply_file"] = reply_file
+                with open(path, "w") as f:
+                    json.dump(existing, f, indent=1, sort_keys=True)
+                return path
+        except Exception:
+            pass
     receipt = {
         "request_id": request_id,
-        "sender": sender,
         "destination": dest,
         "place": place_label,
         "tick": n,
@@ -282,40 +546,36 @@ def _write_visit_receipt(request_id, sender, dest, place_label, n,
     }
     if reply_file is not None:
         receipt["reply_file"] = reply_file
-    path = visit_receipt_path(request_id)
-    if reply_file is not None and os.path.exists(path):
-        try:
-            with open(path) as f:
-                existing = json.load(f)
-            existing.update(receipt)
-            receipt = existing
-        except Exception:
-            pass
     with open(path, "w") as f:
         json.dump(receipt, f, indent=1, sort_keys=True)
     if emit_journal:
         journal(
             "player_letter_visit_receipt",
             n=n,
-            sender=sender,
             request_id=request_id,
             destination=dest,
             status=status,
             arrived=arrived,
-            file=os.path.basename(path),
         )
     return path
 
 
-def load_visit_receipts():
-    """All visit receipts, by filename — what the private view lists."""
-    config.ensure_dirs()
+def load_visit_receipts(as_identity=None):
+    """Visit receipts for the presented identity, gate enforced.
+
+    Correction 3 removed the old all-receipts listing: an unscoped
+    read of everyone's arrivals is exactly the leak being closed.
+    No identity, or a non-allowlisted one, raises
+    DeliveryAccessDenied.
+    """
+    identity = _require_private_access(as_identity, as_identity)
     receipts = []
-    for fname in sorted(os.listdir(config.player_visits_dir())):
+    vdir = _private_subdir(identity, "visits")
+    for fname in sorted(os.listdir(vdir)):
         if not fname.endswith(".visit.json"):
             continue
         try:
-            with open(os.path.join(config.player_visits_dir(), fname)) as f:
+            with open(os.path.join(vdir, fname)) as f:
                 receipts.append(json.load(f))
         except Exception:
             continue
@@ -336,27 +596,32 @@ def submit_letter(sender, text, when=None):
     never knows it existed beyond the journal's category line.
     Delivered: {"delivered": True, "file": ..., "request_id": ...} —
     the letter waits in the player inbox for her next reading pass.
-    The inbox filename IS the request ID (Avery correction 2): it keys
-    the visit receipt, the reply, and every journal row for the letter.
+    The inbox filename IS the request ID: it keys the visit receipt,
+    the reply, and every journal row for the letter. Correction 3:
+    the ID is opaque (see make_request_id), the request -> sender
+    mapping is recorded only in the private store, and every
+    journal row here carries the ID plus category/status only.
     """
     config.ensure_dirs()
     sender = _clean_sender(sender)
+    stamp = when or now_iso()
     check = check_letter(text)
     if not check.allowed:
-        journal(
-            "player_letter_blocked",
-            category=check.category,
-            sender=sender,
-            chars=len(text or ""),
-        )
-        stamp = (when or now_iso()).replace(":", "").replace("-", "")
+        journal("player_letter_blocked", category=check.category)
+        blocked_id = make_request_id(sender, text, stamp)
         path = os.path.join(
-            config.player_blocked_dir(), f"{stamp}_{sender}.json"
+            config.player_blocked_dir(), f"{blocked_id}.json"
         )
+        suffix = 2
+        while os.path.exists(path):
+            path = os.path.join(
+                config.player_blocked_dir(), f"{blocked_id}_{suffix}.json"
+            )
+            suffix += 1
         with open(path, "w") as f:
             json.dump(
-                {"from": sender, "category": check.category,
-                 "chars": len(text or ""), "at": when or now_iso()},
+                {"category": check.category,
+                 "chars": len(text or ""), "at": stamp},
                 f,
             )
         return {
@@ -369,20 +634,25 @@ def submit_letter(sender, text, when=None):
                 "kind, plain, and clean."
             ),
         }
-    stamp = (when or now_iso()).replace(":", "").replace("-", "")
-    fname = f"{stamp}_{sender}.json"
+    request_id = make_request_id(sender, text, stamp) + ".json"
+    fname = request_id
     path = os.path.join(config.player_inbox_dir(), fname)
     suffix = 2
     while os.path.exists(path):
-        fname = f"{stamp}_{sender}_{suffix}.json"
+        # Same submission retried at the door, or a hash collision:
+        # a distinct waiting letter gets a distinct opaque ID, the
+        # original is never overwritten.
+        request_id = (
+            make_request_id(sender, text, f"{stamp}#{suffix}") + ".json"
+        )
+        fname = request_id
         path = os.path.join(config.player_inbox_dir(), fname)
         suffix += 1
-    request_id = fname
     with open(path, "w") as f:
         json.dump({"from": sender, "text": text.strip(),
-                   "at": when or now_iso(), "request_id": request_id}, f)
-    journal("player_letter_submitted", sender=sender, file=fname,
-            request_id=request_id)
+                   "at": stamp, "request_id": request_id}, f)
+    _record_private_request(sender, request_id, when=stamp)
+    journal("player_letter_submitted", request_id=request_id)
     return {"delivered": True, "file": fname, "request_id": request_id}
 
 
@@ -477,35 +747,32 @@ def compose_reply(sender, text, place_label=None, dest=None,
 
 
 def _seal_reply(aethel, body, sender, source_file, request_id=None):
-    """Seal a reply into the outbox exactly as express() seals a piece.
+    """Seal a reply into the sender's PRIVATE delivery area.
 
-    One pass can answer several letters at the same tick, where
-    express() answers one piece per tick by construction; a collision
-    takes a numeric suffix rather than overwriting a letter already
-    sealed.
+    Correction 3 reversed the correction-1/2 choice to reuse the
+    shared outbox: that outbox is spectator-served, so a player
+    reply there is public regardless of any sender field. The reply
+    now lands in the sender's private scope, named by the opaque
+    request ID. Her outbox_count and initiation_log are NOT touched:
+    counting or logging the reply there would reference it on a
+    public surface. If a reply for this request already exists, it
+    is returned unchanged — a replayed pass never seals a second
+    copy (see process_player_letters' replay guard).
     """
-    fname = f"{aethel.tick_count:06d}_reply.txt"
-    suffix = 2
-    while os.path.exists(os.path.join(config.outbox_dir(), fname)):
-        fname = f"{aethel.tick_count:06d}_reply_{suffix}.txt"
-        suffix += 1
-    path = os.path.join(config.outbox_dir(), fname)
+    if request_id is None:
+        request_id = source_file
+    _record_private_request(sender, request_id)
+    path = _private_reply_path(sender, request_id)
+    fname = os.path.basename(path)
+    if os.path.exists(path):
+        return fname
     header = f"Aethel — reply — {now_iso()} (tick {aethel.tick_count})\n\n"
     with open(path, "w") as f:
         f.write(header + body)
-    aethel.outbox_count += 1
-    aethel.initiation_log.append(
-        {"tick": aethel.tick_count, "kind": "reply", "file": fname}
-    )
-    aethel.initiation_log = aethel.initiation_log[-24:]
     journal(
         "player_letter_reply",
         n=aethel.tick_count,
-        sender=sender,
-        file=fname,
-        in_reply_to=source_file,
-        request_id=request_id if request_id is not None else source_file,
-        text=body[:300],
+        request_id=request_id,
     )
     return fname
 
@@ -514,11 +781,13 @@ def _visit_in_diary(n, sender, dest, request_id=None):
     """True when the diary itself records this visit.
 
     The reply's claim is keyed off this, not off the request or the
-    move: a `player_letter_visit` row at this tick, from this sender,
-    to this destination, for this request ID (Avery correction 2:
-    when a request ID is supplied, a visit journaled for a different
-    letter does not count). If the diary cannot be read, the answer
-    is no — an unverifiable visit is not claimed.
+    move: a `player_letter_visit` row at this tick, to this
+    destination, for this request ID (correction 2; correction 3
+    removed the sender from journal rows, so the opaque request ID
+    is the key — it is unique per submission, which is stronger).
+    If the diary cannot be read, the answer is no — an unverifiable
+    visit is not claimed. `sender` is accepted for call-site
+    symmetry and deliberately not journal-matched anymore.
     """
     try:
         rows = get_store().recent(events=["player_letter_visit"], limit=50)
@@ -526,7 +795,6 @@ def _visit_in_diary(n, sender, dest, request_id=None):
         return False
     return any(
         tick == n and payload.get("destination") == dest
-        and payload.get("sender") == sender
         and (request_id is None or payload.get("request_id") == request_id)
         for tick, _event, payload in rows
     )
@@ -553,14 +821,13 @@ def _visit_for_letter(aethel, sender, dest, place_label, n,
         journal(
             "player_letter_visit",
             n=n,
-            sender=sender,
             destination=dest,
             place=place_label,
             already_there=True,
             request_id=request_id,
         )
         aethel.say(
-            f"{sender} asks me to visit {place_label}, and I am "
+            f"A letter asks me to visit {place_label}, and I am "
             "already here. I stay a while longer, on purpose."
         )
         if _visit_in_diary(n, sender, dest, request_id=request_id):
@@ -580,13 +847,12 @@ def _visit_for_letter(aethel, sender, dest, place_label, n,
         aethel._acted("went")
         visit_line = _VISIT_LINES.get(dest)
         aethel.say(
-            f"{sender} asks me to visit {place_label}. I put on "
+            f"A letter asks me to visit {place_label}. I put on "
             f"my coat and go. {visit_line or ''}".rstrip()
         )
         journal(
             "player_letter_visit",
             n=n,
-            sender=sender,
             destination=dest,
             place=place_label,
             already_there=False,
@@ -597,7 +863,6 @@ def _visit_for_letter(aethel, sender, dest, place_label, n,
         journal(
             "player_letter_visit_deferred",
             n=n,
-            sender=sender,
             destination=dest,
             place=place_label,
             reason=type(exc).__name__,
@@ -613,7 +878,6 @@ def _visit_for_letter(aethel, sender, dest, place_label, n,
     journal(
         "player_letter_visit_deferred",
         n=n,
-        sender=sender,
         destination=dest,
         place=place_label,
         reason="visit_not_in_diary",
@@ -653,13 +917,21 @@ def process_player_letters(aethel):
 
         check = check_letter(text)
         if not check.allowed:
-            os.rename(path, os.path.join(config.player_blocked_dir(), fname))
+            # Sanitized blocked record only (correction 3): category
+            # and char count, no sender, no text — the planted file
+            # itself is removed, not renamed, so its contents cannot
+            # ride into the blocked area.
+            blocked_path = os.path.join(
+                config.player_blocked_dir(), fname)
+            with open(blocked_path, "w") as f:
+                json.dump({"category": check.category,
+                           "chars": len(text),
+                           "request_id": request_id}, f)
+            os.remove(path)
             journal(
                 "player_letter_blocked",
                 n=n,
                 category=check.category,
-                sender=sender,
-                at_inbox=True,
                 request_id=request_id,
             )
             results.append({"file": fname, "status": "blocked",
@@ -667,11 +939,29 @@ def process_player_letters(aethel):
                             "request_id": request_id})
             continue
 
-        journal("player_letter_received", n=n, sender=sender,
-                text=text[:300], request_id=request_id)
+        # Replay / retry guard (correction 3): a letter whose reply
+        # is already sealed in the private store was already
+        # answered. A retried inbox copy must not produce a second
+        # reply, a second visit, or a second arrival claim, so it
+        # is filed as read and reported as a duplicate.
+        _record_private_request(sender, request_id)
+        existing_reply = _private_reply_path(sender, request_id)
+        if os.path.exists(existing_reply):
+            os.rename(path, os.path.join(config.player_read_dir(), fname))
+            results.append({
+                "file": fname,
+                "request_id": request_id,
+                "status": "already_answered",
+                "reply_file": os.path.basename(existing_reply),
+                "visit_receipt_file": None,
+                "visited": None,
+                "visit_status": None,
+            })
+            continue
+
+        journal("player_letter_received", n=n, request_id=request_id)
         aethel.say(
-            f"A letter slides under my door — not Donald's hand this "
-            f"time. It is signed {sender}. I read it standing up."
+            "A letter slides under my door. I read it standing up."
         )
         aethel.vitals["vitality"] = min(1.0, aethel.vitals["vitality"] + 0.05)
         aethel.vitals["excitement"] = min(1.0, aethel.vitals["excitement"] + 0.2)
@@ -689,7 +979,7 @@ def process_player_letters(aethel):
                 request_id=request_id,
             )
             receipt_file = os.path.basename(
-                visit_receipt_path(request_id))
+                visit_receipt_path(request_id, sender))
 
         body = compose_reply(sender, text, place_label, dest,
                              visit_status=visit_status,
@@ -703,7 +993,6 @@ def process_player_letters(aethel):
                 "player_letter_reply_filtered",
                 n=n,
                 category=out_check.category,
-                term=out_check.term,
                 request_id=request_id,
             )
             body = (

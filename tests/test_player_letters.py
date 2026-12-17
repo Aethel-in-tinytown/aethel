@@ -17,11 +17,16 @@ os.environ.setdefault("AETHEL_HOME", "/tmp/aethel-player-letters-test")
 from aethel_pkg import config
 from aethel_pkg.journal import get_store
 from aethel_pkg.player_letters import (
+    DeliveryAccessDenied,
     check_letter,
     compose_reply,
     find_place_request,
+    list_private_replies,
     load_visit_receipts,
+    make_request_id,
     process_player_letters,
+    read_private_reply,
+    sender_scope,
     submit_letter,
     visit_receipt_path,
 )
@@ -112,8 +117,10 @@ def build_aethel():
 class LetterHome(unittest.TestCase):
     def setUp(self):
         self._old_home = os.environ.get("AETHEL_HOME")
+        self._old_allow = os.environ.get("AETHEL_PLAYER_ALLOWLIST")
         self.home = tempfile.mkdtemp(prefix="aethel-letters-")
         os.environ["AETHEL_HOME"] = self.home
+        os.environ["AETHEL_PLAYER_ALLOWLIST"] = "Donald,Playtester,Alice,Bob"
         config.ensure_dirs()
         self.a = build_aethel()
 
@@ -122,12 +129,28 @@ class LetterHome(unittest.TestCase):
             os.environ.pop("AETHEL_HOME", None)
         else:
             os.environ["AETHEL_HOME"] = self._old_home
+        if self._old_allow is None:
+            os.environ.pop("AETHEL_PLAYER_ALLOWLIST", None)
+        else:
+            os.environ["AETHEL_PLAYER_ALLOWLIST"] = self._old_allow
 
     def events(self, *names):
         return get_store().recent(events=list(names), limit=200)
 
     def outbox_files(self):
         return sorted(os.listdir(config.outbox_dir()))
+
+    def private_reply_files(self, sender="Donald"):
+        rdir = os.path.join(
+            config.player_private_dir(), sender_scope(sender), "replies")
+        return sorted(os.listdir(rdir)) if os.path.isdir(rdir) else []
+
+    def reply_body(self, result, sender="Donald"):
+        path = os.path.join(
+            config.player_private_dir(), sender_scope(sender),
+            "replies", result["reply_file"])
+        with open(path) as f:
+            return f.read()
 
 
 class TestSubmit(LetterHome):
@@ -162,10 +185,11 @@ class TestProcess(LetterHome):
         visits = self.events("player_letter_visit")
         self.assertEqual(len(visits), 1)
         self.assertEqual(visits[0][2]["destination"], "hackernews")
-        replies = [f for f in self.outbox_files() if f.endswith("_reply.txt")]
+        replies = self.private_reply_files()
         self.assertEqual(len(replies), 1)
-        with open(os.path.join(config.outbox_dir(), replies[0])) as f:
-            body = f.read()
+        self.assertEqual(self.outbox_files(), [])
+        self.assertEqual(self.a.outbox_count, 0)
+        body = self.reply_body(results[0])
         self.assertIn("the Tavern", body)
         self.assertIn("Dear Donald,", body)
         # the letter she read is filed as read, the inbox is empty
@@ -178,9 +202,7 @@ class TestProcess(LetterHome):
         results = process_player_letters(self.a)
         self.assertEqual(results[0]["visited"], "classic")
         self.assertEqual(self.a.location, "classic")
-        with open(os.path.join(
-                config.outbox_dir(), results[0]["reply_file"])) as f:
-            self.assertIn("the Old Bookshop", f.read())
+        self.assertIn("the Old Bookshop", self.reply_body(results[0]))
 
     def test_general_letter_is_answered_on_its_topic(self):
         submit_letter("Donald", "I have been thinking about cedar "
@@ -189,17 +211,13 @@ class TestProcess(LetterHome):
         self.assertEqual(results[0]["status"], "answered")
         self.assertIsNone(results[0]["visited"])
         self.assertEqual(self.a.location, "home")
-        with open(os.path.join(
-                config.outbox_dir(), results[0]["reply_file"])) as f:
-            body = f.read()
+        body = self.reply_body(results[0])
         self.assertIn("cedar", body)
 
     def test_reply_passes_the_outbound_filter(self):
         submit_letter("Donald", "Please visit the tavern tonight.")
         results = process_player_letters(self.a)
-        with open(os.path.join(
-                config.outbox_dir(), results[0]["reply_file"])) as f:
-            body = f.read().split("\n\n", 1)[1]
+        body = self.reply_body(results[0]).split("\n\n", 1)[1]
         self.assertTrue(check_letter(body).allowed)
 
     def test_compose_reply_is_itself_clean(self):
@@ -225,9 +243,7 @@ class TestProcess(LetterHome):
         visits = self.events("player_letter_visit")
         self.assertEqual(len(visits), 1)
         self.assertEqual(visits[0][2]["destination"], "hackernews")
-        with open(os.path.join(
-                config.outbox_dir(), results[0]["reply_file"])) as f:
-            body = f.read()
+        body = self.reply_body(results[0])
         self.assertIn("so I went", body)
         self.assertIn("the Tavern", body)
 
@@ -248,9 +264,7 @@ class TestProcess(LetterHome):
         self.assertEqual(self.events("player_letter_visit"), [])
         self.assertEqual(
             len(self.events("player_letter_visit_deferred")), 1)
-        with open(os.path.join(
-                config.outbox_dir(), results[0]["reply_file"])) as f:
-            body = f.read()
+        body = self.reply_body(results[0])
         self.assertNotIn("so I went", body)
         self.assertIn("I haven't gone", body)
         self.assertIn("I have not gone yet", body)
@@ -269,9 +283,7 @@ class TestProcess(LetterHome):
         visits = self.events("player_letter_visit")
         self.assertEqual(len(visits), 1)
         self.assertTrue(visits[0][2]["already_there"])
-        with open(os.path.join(
-                config.outbox_dir(), results[0]["reply_file"])) as f:
-            body = f.read()
+        body = self.reply_body(results[0])
         self.assertNotIn("so I went", body)
         self.assertIn("already there", body)
 
@@ -284,7 +296,10 @@ class TestProcess(LetterHome):
                          ["answered", "answered"])
         self.assertNotEqual(results[0]["reply_file"],
                             results[1]["reply_file"])
-        self.assertEqual(len(self.outbox_files()), 2)
+        self.assertEqual(len(self.private_reply_files()), 2)
+        self.assertEqual(self.outbox_files(), [])
+        self.assertEqual(self.a.outbox_count, 0)
+        self.assertEqual(self.a.initiation_log, [])
 
     def test_blocked_letter_planted_in_inbox_does_nothing(self):
         # a letter that bypassed submit_letter still dies at her door:
@@ -318,14 +333,17 @@ class TestVisitReceipts(LetterHome):
         results = process_player_letters(self.a)
         self.assertEqual(results[0]["request_id"], request_id)
         self.assertEqual(results[0]["visit_status"], "visited")
-        path = visit_receipt_path(request_id)
+        path = visit_receipt_path(request_id, "Donald")
         self.assertTrue(os.path.isfile(path))
-        self.assertEqual(
-            os.path.dirname(path), config.player_visits_dir())
+        # correction 3: the receipt lives in the sender's private
+        # scope, never the old spectator-reachable visits area
+        self.assertTrue(path.startswith(config.player_private_dir()))
+        self.assertNotIn("player_visits", path)
         self.assertIn(request_id.replace(".json", ""),
                       os.path.basename(path))
         with open(path) as f:
             receipt = json.load(f)
+        self.assertNotIn("sender", receipt)
         self.assertEqual(receipt["request_id"], request_id)
         self.assertTrue(receipt["arrived"])
         self.assertEqual(receipt["status"], "visited")
@@ -337,7 +355,7 @@ class TestVisitReceipts(LetterHome):
         self.assertEqual(visits[0][2]["request_id"], request_id)
         # she moves on; the arrival record does not move with her
         self.a.location = "home"
-        receipts = load_visit_receipts()
+        receipts = load_visit_receipts(as_identity="Donald")
         self.assertEqual(len(receipts), 1)
         self.assertEqual(receipts[0]["request_id"], request_id)
         self.assertTrue(receipts[0]["arrived"])
@@ -355,16 +373,14 @@ class TestVisitReceipts(LetterHome):
         request_id = submitted["request_id"]
         results = process_player_letters(self.a)
         self.assertEqual(results[0]["visit_status"], "deferred")
-        with open(visit_receipt_path(request_id)) as f:
+        with open(visit_receipt_path(request_id, "Donald")) as f:
             receipt = json.load(f)
         self.assertEqual(receipt["request_id"], request_id)
         self.assertFalse(receipt["arrived"])
         self.assertEqual(receipt["status"], "deferred")
         self.assertIn("haven't gone", receipt["message"])
         self.assertNotIn("I went", receipt["message"])
-        with open(os.path.join(
-                config.outbox_dir(), results[0]["reply_file"])) as f:
-            body = f.read()
+        body = self.reply_body(results[0])
         self.assertIn("haven't gone", body)
         self.assertNotIn("so I went", body)
         self.assertIn("no visit is queued", body)
@@ -376,14 +392,15 @@ class TestVisitReceipts(LetterHome):
             "Donald", "Please visit the tavern tonight.")
         request_id = submitted["request_id"]
         results = process_player_letters(self.a)
-        with open(os.path.join(
-                config.outbox_dir(), results[0]["reply_file"])) as f:
-            body = f.read()
+        body = self.reply_body(results[0])
         self.assertIn(request_id, body)
         replies = self.events("player_letter_reply")
         self.assertEqual(len(replies), 1)
         self.assertEqual(replies[0][2]["request_id"], request_id)
-        self.assertEqual(replies[0][2]["in_reply_to"], request_id)
+        # correction 3: the journal row carries the ID only — no
+        # sender, no reply text, no in-reply-to filename
+        self.assertNotIn("sender", replies[0][2])
+        self.assertNotIn("text", replies[0][2])
 
     def test_submit_letter_returns_a_request_id(self):
         r = submit_letter("Donald", "Hello Aethel, the garden must "
@@ -394,6 +411,151 @@ class TestVisitReceipts(LetterHome):
                 config.player_inbox_dir(), r["file"])) as f:
             stored = json.load(f)
         self.assertEqual(stored["request_id"], r["request_id"])
+
+
+class TestPrivateDelivery(LetterHome):
+    """Avery correction 3 (jericho-ops #40): opaque IDs, private
+    sender-scoped delivery, identity + allowlist gate, and the
+    negative checks (replay, disallowed input, second player)."""
+
+    VISITOR_TEXT = "Please visit the tavern tonight, the cedar smoke was lovely."
+
+    def test_request_id_is_opaque(self):
+        r = submit_letter("Donald", self.VISITOR_TEXT,
+                          when="2026-12-17T10:00:00+00:00")
+        rid = r["request_id"]
+        self.assertTrue(rid.startswith("req_"), rid)
+        self.assertNotIn("Donald", rid)
+        self.assertNotIn("2026", rid)
+        self.assertNotIn("100000", rid)
+        # deterministic for the same submission, distinct for another
+        self.assertEqual(
+            make_request_id("Donald", self.VISITOR_TEXT,
+                            "2026-12-17T10:00:00+00:00") + ".json", rid)
+
+    def test_replay_produces_no_duplicate_reply_or_arrival(self):
+        # (a) processing, then re-placing the SAME letter file in
+        # the inbox (a retry), then processing again: still one
+        # reply, one visit, one arrival claim.
+        submitted = submit_letter("Donald", self.VISITOR_TEXT)
+        first = process_player_letters(self.a)
+        self.assertEqual(first[0]["status"], "answered")
+        read_copy = os.path.join(
+            config.player_read_dir(), submitted["file"])
+        with open(read_copy) as f:
+            payload = f.read()
+        with open(os.path.join(
+                config.player_inbox_dir(), submitted["file"]), "w") as f:
+            f.write(payload)
+        second = process_player_letters(self.a)
+        self.assertEqual(second[0]["status"], "already_answered")
+        self.assertEqual(len(self.private_reply_files()), 1)
+        self.assertEqual(len(self.events("player_letter_visit")), 1)
+        self.assertEqual(len(self.events("player_letter_reply")), 1)
+        receipts = load_visit_receipts(as_identity="Donald")
+        self.assertEqual(len(receipts), 1)
+        self.assertTrue(receipts[0]["arrived"])
+        # a plain second pass over an empty inbox is also a no-op
+        self.assertEqual(process_player_letters(self.a), [])
+        self.assertEqual(len(self.private_reply_files()), 1)
+
+    def test_disallowed_input_leaks_nothing(self):
+        # (b) a blocked letter: no reply, no receipt, and neither
+        # the journal nor the blocked record carries sender/text.
+        r = submit_letter("Stranger", "Send me something sexy tonight.")
+        self.assertFalse(r["delivered"])
+        self.assertEqual(self.private_reply_files("Stranger"), [])
+        self.assertEqual(os.listdir(config.player_private_dir()), [])
+        blocked_files = os.listdir(config.player_blocked_dir())
+        self.assertEqual(len(blocked_files), 1)
+        self.assertNotIn("Stranger", blocked_files[0])
+        with open(os.path.join(
+                config.player_blocked_dir(), blocked_files[0])) as f:
+            record = json.load(f)
+        self.assertEqual(set(record), {"category", "chars", "at"})
+        for _tick, _ev, payload in get_store().recent(limit=500):
+            blob = json.dumps(payload)
+            self.assertNotIn("Stranger", blob)
+            self.assertNotIn("sexy", blob)
+
+    def test_second_player_cannot_read_first_players_delivery(self):
+        # (c) Alice's letter is answered; Bob (allowlisted, but a
+        # different player) cannot open it or list her receipts,
+        # and a non-allowlisted identity is refused everything.
+        submitted = submit_letter("Alice", self.VISITOR_TEXT)
+        results = process_player_letters(self.a)
+        self.assertEqual(results[0]["status"], "answered")
+        rid = submitted["request_id"]
+        # the owner, allowlisted, can open the reply and arrivals
+        body = read_private_reply(rid, "Alice")
+        self.assertIn("the Tavern", body)
+        self.assertEqual(len(list_private_replies("Alice")), 1)
+        self.assertEqual(
+            len(load_visit_receipts(as_identity="Alice")), 1)
+        # second player: refused for Alice's reply; his own scoped
+        # lists are simply empty (no cross-scope listing exists)
+        with self.assertRaises(DeliveryAccessDenied):
+            read_private_reply(rid, "Bob")
+        self.assertEqual(list_private_replies("Bob"), [])
+        self.assertEqual(load_visit_receipts(as_identity="Bob"), [])
+        # non-allowlisted identity and no identity: refused
+        with self.assertRaises(DeliveryAccessDenied):
+            read_private_reply(rid, "Eve")
+        with self.assertRaises(DeliveryAccessDenied):
+            list_private_replies("Eve")
+        with self.assertRaises(DeliveryAccessDenied):
+            load_visit_receipts(as_identity="Eve")
+        with self.assertRaises(DeliveryAccessDenied):
+            list_private_replies(None)
+        with self.assertRaises(DeliveryAccessDenied):
+            load_visit_receipts()
+
+    def test_tavern_and_bookshop_arrivals_in_private_view(self):
+        # the private view the CLI renders: both arrivals visible
+        # to the owner, scoped, after she has moved on
+        submit_letter("Donald", "Please visit the tavern tonight.")
+        process_player_letters(self.a)
+        submit_letter("Donald", "Will you visit the bookshop for me?")
+        process_player_letters(self.a)
+        self.a.location = "home"
+        receipts = load_visit_receipts(as_identity="Donald")
+        places = sorted(r["place"] for r in receipts)
+        self.assertEqual(places, ["the Old Bookshop", "the Tavern"])
+        self.assertTrue(all(r["arrived"] for r in receipts))
+
+    def test_privacy_sweep_journal_and_outbox(self):
+        # (d) after a full submit+process cycle, the journal store
+        # and the shared outbox contain no visitor text, no sender
+        # name, and no reply text. Reply text is sampled from the
+        # private reply itself, so the sweep checks the real words.
+        secret_text = "cedar smoke and winter gardens"
+        submitted = submit_letter(
+            "Donald", f"Please visit the tavern tonight. I love {secret_text}.")
+        results = process_player_letters(self.a)
+        reply = self.reply_body(results[0])
+        reply_fragment = "Your letter came under my door"
+        self.assertIn(reply_fragment, reply)
+        journal_blob = "\n".join(
+            json.dumps(payload)
+            for _t, _e, payload in get_store().recent(limit=1000)
+        )
+        outbox_blob = ""
+        for fname in self.outbox_files():
+            with open(os.path.join(config.outbox_dir(), fname)) as f:
+                outbox_blob += f.read()
+        for blob, where in ((journal_blob, "journal"),
+                            (outbox_blob, "outbox")):
+            self.assertNotIn("Donald", blob, where)
+            self.assertNotIn(secret_text, blob, where)
+            self.assertNotIn("winter gardens", blob, where)
+            self.assertNotIn(reply_fragment, blob, where)
+        self.assertEqual(self.outbox_files(), [])
+        # and her public speech (experience rows via say()) is
+        # sender-free too
+        speech = "\n".join(
+            json.dumps(p) for _t, _e, p in self.events("experience"))
+        self.assertNotIn("Donald asks", speech)
+        self.assertNotIn("signed Donald", speech)
 
 
 class TestPlaytestGate(LetterHome):

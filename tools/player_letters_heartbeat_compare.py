@@ -16,7 +16,9 @@ read boundary (``n % 60 == 0``):
 - letter arm (opt-in set, one Tavern letter submitted at the door):
   ``player_letter_received`` and ``player_letter_visit``
   (destination ``hackernews``, place ``the Tavern``) at tick 60, and a
-  sealed reply ``000060_reply.txt`` in the outbox at tick 60.
+  sealed reply in the sender's PRIVATE delivery store at tick 60
+  (Avery correction 3: never the shared outbox; the report also
+  verifies the outbox holds no reply).
 - control arm (opt-in set, no letter): zero ``player_letter_*``
   events, no reply.
 - no-opt-in arm (letter file waiting in the player inbox,
@@ -198,12 +200,21 @@ def cmd_report(_args):
             {"tick": tick, "payload": payload} for tick, _e, payload in rows
         ]
     outbox = config.outbox_dir()
-    replies = []
+    outbox_replies = []
     if os.path.isdir(outbox):
         for f in sorted(os.listdir(outbox)):
             if "_reply" in f and f.endswith(".txt"):
-                with open(os.path.join(outbox, f)) as fh:
-                    replies.append({"file": f, "body": fh.read()})
+                outbox_replies.append(f)
+    # Correction 3: replies are sealed in the private delivery store.
+    replies = []
+    private = config.player_private_dir()
+    if os.path.isdir(private):
+        for dirpath, _dirs, files in os.walk(private):
+            for f in sorted(files):
+                if f.endswith(".reply.txt"):
+                    with open(os.path.join(dirpath, f)) as fh:
+                        replies.append({"file": f, "body": fh.read()})
+    replies.sort(key=lambda r: r["file"])
     read_dir = config.player_read_dir()
     read_files = sorted(os.listdir(read_dir)) if os.path.isdir(read_dir) else []
     inbox = config.player_inbox_dir()
@@ -212,6 +223,7 @@ def cmd_report(_args):
         "phase": "report",
         "events": events,
         "replies": replies,
+        "outbox_replies": outbox_replies,
         "player_read_files": read_files,
         "player_inbox_waiting": waiting,
     }, indent=1))
@@ -282,7 +294,9 @@ def cmd_all(args):
                     "place") == "the Tavern"
             ),
             "letter_reply_sealed_000060": (
-                [r["file"] for r in letter["replies"]] == ["000060_reply.txt"]
+                len(letter["replies"]) == 1
+                and letter["replies"][0]["file"].endswith(".reply.txt")
+                and letter.get("outbox_replies", []) == []
             ),
             "letter_read_and_inbox_empty": (
                 len(letter["player_read_files"]) == 1
