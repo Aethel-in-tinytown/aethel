@@ -30,6 +30,35 @@ TONE_EFFECTS_ENABLED = False
 # rework on 2026-11-01, so no endpoint constants remain.
 VOICE_POLISH_ENABLED = os.environ.get("AETHEL_VOICE_POLISH", "") == "1"
 
+# Player letters playtest (2026-12-17, Avery correction 1 on
+# jericho-ops issue #40): the organism hook that reads player letters
+# ships OFF BY DEFAULT. It does nothing at all -- no import of the
+# player_letters module, no inbox scan, no journal event -- unless the
+# isolated-playtest opt-in is explicitly set in the environment:
+#
+#     AETHEL_PLAYER_LETTERS=1
+#
+# This is a playtest opt-in only, never a live-service enable: the
+# live tree does not carry this gate and this branch is not deployed.
+# PLAYER_LETTERS_PLAYTEST_ENABLED is the import-time snapshot, on the
+# VOICE_POLISH_ENABLED precedent above; the hook itself calls
+# player_letters_enabled() so a test process can toggle the opt-in
+# without re-importing the package.
+PLAYER_LETTERS_PLAYTEST_ENABLED = (
+    os.environ.get("AETHEL_PLAYER_LETTERS", "") == "1"
+)
+
+
+def player_letters_enabled():
+    """True only when the isolated player-letters playtest opt-in is set.
+
+    Read dynamically (not from the import-time snapshot) so tests and
+    the deterministic comparison fixture can prove both states in
+    separate processes, and so a default run is identical to a run
+    with no hook present.
+    """
+    return os.environ.get("AETHEL_PLAYER_LETTERS", "") == "1"
+
 
 def base_dir():
     return os.environ.get("AETHEL_HOME", os.path.expanduser("~/workspace/aethel"))

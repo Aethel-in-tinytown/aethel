@@ -1394,6 +1394,25 @@ class Aethel:
     SLEEP_EVERY_TICKS = 120
     SLEEP_LENGTH_TICKS = 20
 
+    # Player letters playtest (2026-12-16; gated 2026-12-17, Avery
+    # correction 1 on jericho-ops issue #40): the postbox cadence.
+    # Donald's letters are read in _sense every tick because that
+    # channel is the standing care line; a player's letter is an
+    # event, not a sensation -- it moves her feet and seals a reply --
+    # so it belongs on a faculty cadence, not in the per-tick sensory
+    # stream. 60 ticks is crossroads' cadence, the other faculty that
+    # answers the world by moving her, and at 30 seconds a tick it
+    # bounds a letter's wait at half an hour of her life: the reread's
+    # 240 was rejected because a book on her own shelf can wait two
+    # hours and a stranger's letter, in a playtest, should not. The
+    # check lives in _sense, which runs on sleeping and locked ticks
+    # too, so a boundary she sleeps through costs the letter at most
+    # the rest of the hour, never the letter.
+    # GATE: the hook fires only under the explicit isolated-playtest
+    # opt-in (config.player_letters_enabled(), AETHEL_PLAYER_LETTERS=1).
+    # Off by default; a default run never calls it.
+    PLAYER_LETTER_EVERY_TICKS = 60
+
     NEED_BURN = 1.75
     VITALITY_BURN = 1.25
 
@@ -2469,7 +2488,37 @@ class Aethel:
         except Exception as e:
             journal("letter_error", error=str(e)[:120])
 
+        if config.player_letters_enabled() and (
+            n % self.PLAYER_LETTER_EVERY_TICKS == 0
+        ):
+            self._read_player_letters(n)
+
         self._perceive(n)
+
+    def _read_player_letters(self, n):
+        """One postbox pass: read waiting player letters, act, answer.
+
+        Playtest opt-in only: with AETHEL_PLAYER_LETTERS unset (the
+        default) this returns [] immediately, imports nothing, scans
+        no inbox and journals nothing, so a default heartbeat is
+        identical to one with no hook present.
+
+        The whole pass lives in player_letters.process_player_letters
+        (the filter runs there a second time, so a letter that reached
+        the inbox by a path that skipped the door still dies at hers:
+        no impulse, no visit, no reply). A failure of the pass itself
+        is journaled and swallowed, in _sense's own letter_error
+        shape: the postbox may jam, her heartbeat may not.
+        """
+        if not config.player_letters_enabled():
+            return []
+        try:
+            from . import player_letters as _player_letters
+
+            return _player_letters.process_player_letters(self)
+        except Exception as e:
+            journal("player_letter_error", n=n, error=str(e)[:120])
+            return []
 
     def _metabolize(self, n):
         """Handle sleep and urgent bodily states; return whether ordinary action is preempted."""

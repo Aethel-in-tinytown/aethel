@@ -294,5 +294,59 @@ class TestProcess(LetterHome):
         self.assertEqual(len(os.listdir(config.player_blocked_dir())), 1)
 
 
+class TestPlaytestGate(LetterHome):
+    """Avery correction 1 (jericho-ops #40): the organism hook is off
+    by default; only the explicit isolated-playtest opt-in opens it."""
+
+    def setUp(self):
+        super().setUp()
+        self._old_optin = os.environ.pop("AETHEL_PLAYER_LETTERS", None)
+
+    def tearDown(self):
+        if self._old_optin is not None:
+            os.environ["AETHEL_PLAYER_LETTERS"] = self._old_optin
+        else:
+            os.environ.pop("AETHEL_PLAYER_LETTERS", None)
+        super().tearDown()
+
+    def test_gate_is_off_by_default(self):
+        self.assertFalse(config.player_letters_enabled())
+
+    def test_hook_does_nothing_without_opt_in(self):
+        # a waiting letter is untouched: no pass, no events, no reply
+        submit_letter("Playtester", "Please visit the tavern tonight.")
+        # submit_letter journals its own arrival; clear that record's
+        # shadow by checking only the events a reading pass produces
+        before = self.events(
+            "player_letter_received", "player_letter_visit",
+            "player_letter_reply", "player_letter_error",
+        )
+        self.assertEqual(before, [])
+        self.assertEqual(self.a._read_player_letters(60), [])
+        self.assertEqual(self.a.location, "home")
+        self.assertEqual(len(os.listdir(config.player_inbox_dir())), 1)
+        self.assertEqual(self.outbox_files(), [])
+        self.assertEqual(
+            self.events(
+                "player_letter_received", "player_letter_visit",
+                "player_letter_reply", "player_letter_error",
+            ),
+            [],
+        )
+
+    def test_hook_runs_only_with_explicit_opt_in(self):
+        from unittest import mock
+
+        import aethel_pkg.player_letters as pl_module
+
+        os.environ["AETHEL_PLAYER_LETTERS"] = "1"
+        self.assertTrue(config.player_letters_enabled())
+        with mock.patch.object(
+            pl_module, "process_player_letters", return_value=["sentinel"]
+        ) as mocked:
+            self.assertEqual(self.a._read_player_letters(60), ["sentinel"])
+        mocked.assert_called_once_with(self.a)
+
+
 if __name__ == "__main__":
     unittest.main()
