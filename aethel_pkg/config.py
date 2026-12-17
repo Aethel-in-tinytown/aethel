@@ -63,6 +63,21 @@ def outbox_dir():
     return os.path.join(letters_dir(), "outbox")
 
 
+def player_inbox_dir():
+    """Player letters that passed the filter, waiting for her to read them."""
+    return os.path.join(letters_dir(), "player_inbox")
+
+
+def player_read_dir():
+    """Player letters she has read and answered."""
+    return os.path.join(letters_dir(), "player_read")
+
+
+def player_blocked_dir():
+    """Records of player letters the PG-13 filter turned away."""
+    return os.path.join(letters_dir(), "blocked")
+
+
 def ocw_catalog_path():
     return os.path.join(base_dir(), "ocw_catalog.json")
 
@@ -86,6 +101,9 @@ def ensure_dirs():
         letters_dir(),
         letters_read_dir(),
         outbox_dir(),
+        player_inbox_dir(),
+        player_read_dir(),
+        player_blocked_dir(),
         schoolhouse_lessons_dir(),
     ):
         os.makedirs(p, exist_ok=True)
