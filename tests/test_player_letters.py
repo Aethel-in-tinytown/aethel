@@ -20,8 +20,10 @@ from aethel_pkg.player_letters import (
     check_letter,
     compose_reply,
     find_place_request,
+    load_visit_receipts,
     process_player_letters,
     submit_letter,
+    visit_receipt_path,
 )
 from test_dreams import make_aethel
 
@@ -211,7 +213,9 @@ class TestProcess(LetterHome):
         body = compose_reply("Donald", "go to the tavern",
                              "the Tavern", "hackernews")
         self.assertNotIn("so I went", body)
+        self.assertIn("I haven't gone", body)
         self.assertIn("I have not gone yet", body)
+        self.assertIn("no visit is queued", body)
 
     def test_reply_claims_the_visit_the_diary_records(self):
         # (a) the visit is journaled, so the reply may name it.
@@ -248,8 +252,12 @@ class TestProcess(LetterHome):
                 config.outbox_dir(), results[0]["reply_file"])) as f:
             body = f.read()
         self.assertNotIn("so I went", body)
+        self.assertIn("I haven't gone", body)
         self.assertIn("I have not gone yet", body)
-        self.assertIn("I will", body)
+        # Avery correction 2: no future visit is promised or described
+        # as queued — none is queued in code.
+        self.assertIn("no visit is queued", body)
+        self.assertNotIn("but I will", body)
 
     def test_already_there_reply_does_not_claim_she_went(self):
         # she was already at the Tavern: the diary records the stay,
@@ -292,6 +300,100 @@ class TestProcess(LetterHome):
         self.assertEqual(self.events("player_letter_visit"), [])
         self.assertEqual(self.events("player_letter_reply"), [])
         self.assertEqual(len(os.listdir(config.player_blocked_dir())), 1)
+
+
+class TestVisitReceipts(LetterHome):
+    """Avery correction 2 (jericho-ops #40): durable arrival record
+    keyed by request ID, honest deferral wording, request ID in the
+    reply."""
+
+    def test_arrival_record_exists_and_is_keyed_by_request_id(self):
+        # (a) after a successful visit, a durable receipt exists in
+        # the player-visits area, keyed by the letter's request ID,
+        # and it still records the arrival after she has moved on.
+        submitted = submit_letter(
+            "Donald", "Please visit the tavern tonight.")
+        request_id = submitted["request_id"]
+        self.assertEqual(request_id, submitted["file"])
+        results = process_player_letters(self.a)
+        self.assertEqual(results[0]["request_id"], request_id)
+        self.assertEqual(results[0]["visit_status"], "visited")
+        path = visit_receipt_path(request_id)
+        self.assertTrue(os.path.isfile(path))
+        self.assertEqual(
+            os.path.dirname(path), config.player_visits_dir())
+        self.assertIn(request_id.replace(".json", ""),
+                      os.path.basename(path))
+        with open(path) as f:
+            receipt = json.load(f)
+        self.assertEqual(receipt["request_id"], request_id)
+        self.assertTrue(receipt["arrived"])
+        self.assertEqual(receipt["status"], "visited")
+        self.assertEqual(receipt["destination"], "hackernews")
+        self.assertEqual(receipt["place"], "the Tavern")
+        self.assertEqual(receipt["reply_file"], results[0]["reply_file"])
+        # the journal visit row carries the same key
+        visits = self.events("player_letter_visit")
+        self.assertEqual(visits[0][2]["request_id"], request_id)
+        # she moves on; the arrival record does not move with her
+        self.a.location = "home"
+        receipts = load_visit_receipts()
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(receipts[0]["request_id"], request_id)
+        self.assertTrue(receipts[0]["arrived"])
+
+    def test_deferred_visit_receipt_and_reply_claim_no_arrival(self):
+        # (b) a deferred visit: receipt and reply both say she
+        # hasn't gone, neither claims an arrival, and no future
+        # visit is described as queued.
+        def boom(*args, **kw):
+            raise RuntimeError("ledger unavailable")
+
+        self.a._want_touch = boom
+        submitted = submit_letter(
+            "Donald", "Please visit the tavern tonight.")
+        request_id = submitted["request_id"]
+        results = process_player_letters(self.a)
+        self.assertEqual(results[0]["visit_status"], "deferred")
+        with open(visit_receipt_path(request_id)) as f:
+            receipt = json.load(f)
+        self.assertEqual(receipt["request_id"], request_id)
+        self.assertFalse(receipt["arrived"])
+        self.assertEqual(receipt["status"], "deferred")
+        self.assertIn("haven't gone", receipt["message"])
+        self.assertNotIn("I went", receipt["message"])
+        with open(os.path.join(
+                config.outbox_dir(), results[0]["reply_file"])) as f:
+            body = f.read()
+        self.assertIn("haven't gone", body)
+        self.assertNotIn("so I went", body)
+        self.assertIn("no visit is queued", body)
+
+    def test_reply_references_the_request_id(self):
+        # (c) the sealed reply and its journal row name the request
+        # ID of the letter being answered.
+        submitted = submit_letter(
+            "Donald", "Please visit the tavern tonight.")
+        request_id = submitted["request_id"]
+        results = process_player_letters(self.a)
+        with open(os.path.join(
+                config.outbox_dir(), results[0]["reply_file"])) as f:
+            body = f.read()
+        self.assertIn(request_id, body)
+        replies = self.events("player_letter_reply")
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(replies[0][2]["request_id"], request_id)
+        self.assertEqual(replies[0][2]["in_reply_to"], request_id)
+
+    def test_submit_letter_returns_a_request_id(self):
+        r = submit_letter("Donald", "Hello Aethel, the garden must "
+                                    "be lovely now.")
+        self.assertTrue(r["delivered"])
+        self.assertEqual(r["request_id"], r["file"])
+        with open(os.path.join(
+                config.player_inbox_dir(), r["file"])) as f:
+            stored = json.load(f)
+        self.assertEqual(stored["request_id"], r["request_id"])
 
 
 class TestPlaytestGate(LetterHome):

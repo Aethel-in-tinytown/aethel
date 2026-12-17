@@ -9,7 +9,16 @@ Usage (from ~/workspace):
     python3 player_letters.py send "Please visit the tavern tonight." --from Donald
     python3 player_letters.py run        # she reads, acts, and answers
     python3 player_letters.py replies    # read what she wrote back
+    python3 player_letters.py visits     # visit receipts, by request ID
     python3 player_letters.py inbox      # letters still waiting for her
+
+The `visits` command is the private player view for Avery correction
+2 (jericho-ops #40): it reads the durable per-letter visit receipts
+in letters/player_visits/ (one JSON file per request ID), so a visit
+she made during a tick stays visible even after she has moved on to
+somewhere else by the end of that tick. A receipt only claims an
+arrival (arrived: True) when a visit actually occurred; a deferred
+visit reads "I haven't gone" and arrived: False.
 """
 
 import argparse
@@ -30,6 +39,7 @@ def cmd_send(args):
     result = submit_letter(args.sender, args.text)
     if result["delivered"]:
         print(f"Delivered. She will read it on the next run: {result['file']}")
+        print(f"Request ID: {result['request_id']}")
         return 0
     print(result["message"])
     print(f"(turned away: {result['category']})")
@@ -76,9 +86,34 @@ def cmd_run(args):
             print(
                 f"{r['file']}: answered -> outbox/{r['reply_file']}"
                 + (f" (visited {r['visited']})" if r["visited"] else "")
+                + (f" (request {r['request_id']}, visit receipt "
+                   f"{r['visit_receipt_file']})"
+                   if r.get("visit_receipt_file") else
+                   f" (request {r.get('request_id', r['file'])})")
             )
         else:
             print(f"{r['file']}: BLOCKED at her door ({r['category']})")
+    return 0
+
+
+def cmd_visits(args):
+    """Private player view: durable visit receipts, by request ID."""
+    from aethel_pkg.player_letters import load_visit_receipts
+
+    receipts = load_visit_receipts()
+    if not receipts:
+        print("No visit receipts yet. Send a letter asking her to "
+              "visit a place, then run.")
+        return 0
+    for r in receipts:
+        arrived = "arrived" if r.get("arrived") else "not arrived"
+        print(
+            f"{r.get('request_id')}: {arrived} — {r.get('place')} "
+            f"(status {r.get('status')}, tick {r.get('tick')})"
+        )
+        print(f"  {r.get('message', '')}")
+        if r.get("reply_file"):
+            print(f"  reply: outbox/{r['reply_file']}")
     return 0
 
 
@@ -115,6 +150,9 @@ def main(argv=None):
 
     rp = sub.add_parser("replies", help="read her reply letters")
     rp.set_defaults(fn=cmd_replies)
+
+    v = sub.add_parser("visits", help="visit receipts, by request ID")
+    v.set_defaults(fn=cmd_visits)
 
     i = sub.add_parser("inbox", help="list letters waiting for her")
     i.set_defaults(fn=cmd_inbox)

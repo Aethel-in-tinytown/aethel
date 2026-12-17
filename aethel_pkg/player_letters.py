@@ -32,8 +32,22 @@ building a parallel one:
   claim she visited a place only when the diary itself holds the
   `player_letter_visit` entry for that visit. The composer is keyed
   off the journaled visit, never off the request: if the move failed
-  or was deferred, the reply says she has not gone yet and will go,
-  and if she was already there it says that instead of "I went."
+  or was deferred, the reply says plainly that she hasn't gone, and
+  it does not promise or describe a future visit as queued (no visit
+  is queued in code), and if she was already there it says that
+  instead of "I went."
+- Request IDs and visit receipts (Avery correction 2, 2026-12-17,
+  jericho-ops #40): every submitted letter's inbox filename is its
+  request ID. That ID is threaded through processing so the journal
+  visit/deferral rows, the sealed reply, and the durable visit
+  receipt are all keyed by it, not just by sender/tick/destination.
+  The receipt lives in `config.player_visits_dir()` (one JSON file
+  per request ID) and is the arrival record the private player view
+  reads: it records that she arrived at the requested place for
+  that letter, so the arrival stays visible after she has moved on
+  by the end of the tick. A deferred visit's receipt records
+  `arrived: false` and the same "haven't gone" wording as the
+  reply; it never claims an arrival that did not happen.
 
 Deterministic throughout: no seeded draws, no model calls. The reply
 is composed from fixed templates in her register, so a playtest reads
@@ -212,6 +226,103 @@ def _clean_sender(sender):
 
 
 # ---------------------------------------------------------------------
+# Visit receipts (Avery correction 2). One durable JSON record per
+# request ID in config.player_visits_dir() — the playtest data area
+# the private player view (player_letters CLI, `visits` command)
+# reads. The visit itself happens during her reading pass and she
+# may have moved on by the end of the tick, so the end-of-tick
+# snapshot cannot prove the arrival; this receipt can, and it stays
+# on disk after she leaves the place. A receipt with arrived=True is
+# written only for a visit that actually occurred; a deferred visit
+# gets arrived=False and the plain haven't-gone wording.
+# ---------------------------------------------------------------------
+
+DEFERRED_WORDING = "I haven't gone."
+
+
+def visit_receipt_path(request_id):
+    """Path of the visit receipt keyed by one letter's request ID."""
+    stem = str(request_id or "unknown")
+    if stem.endswith(".json"):
+        stem = stem[: -len(".json")]
+    stem = re.sub(r"[^A-Za-z0-9._+\-]", "_", stem)
+    return os.path.join(config.player_visits_dir(), f"{stem}.visit.json")
+
+
+def _receipt_message(status, place_label):
+    if status == "visited":
+        return f"I went to {place_label} for your letter."
+    if status == "already_there":
+        return (
+            f"I was already at {place_label} when your letter came, "
+            "so I stayed a while longer, on purpose."
+        )
+    return (
+        f"{DEFERRED_WORDING} No visit is queued for later, and I "
+        "won't claim a trip I have not made."
+    )
+
+
+def _write_visit_receipt(request_id, sender, dest, place_label, n,
+                         status, reply_file=None, emit_journal=True):
+    """Write (or update) the visit receipt for one request ID."""
+    config.ensure_dirs()
+    arrived = status in ("visited", "already_there")
+    receipt = {
+        "request_id": request_id,
+        "sender": sender,
+        "destination": dest,
+        "place": place_label,
+        "tick": n,
+        "status": status,
+        "arrived": arrived,
+        "already_there": status == "already_there",
+        "at": now_iso(),
+        "message": _receipt_message(status, place_label),
+    }
+    if reply_file is not None:
+        receipt["reply_file"] = reply_file
+    path = visit_receipt_path(request_id)
+    if reply_file is not None and os.path.exists(path):
+        try:
+            with open(path) as f:
+                existing = json.load(f)
+            existing.update(receipt)
+            receipt = existing
+        except Exception:
+            pass
+    with open(path, "w") as f:
+        json.dump(receipt, f, indent=1, sort_keys=True)
+    if emit_journal:
+        journal(
+            "player_letter_visit_receipt",
+            n=n,
+            sender=sender,
+            request_id=request_id,
+            destination=dest,
+            status=status,
+            arrived=arrived,
+            file=os.path.basename(path),
+        )
+    return path
+
+
+def load_visit_receipts():
+    """All visit receipts, by filename — what the private view lists."""
+    config.ensure_dirs()
+    receipts = []
+    for fname in sorted(os.listdir(config.player_visits_dir())):
+        if not fname.endswith(".visit.json"):
+            continue
+        try:
+            with open(os.path.join(config.player_visits_dir(), fname)) as f:
+                receipts.append(json.load(f))
+        except Exception:
+            continue
+    return receipts
+
+
+# ---------------------------------------------------------------------
 # Intake. The filter runs HERE, before any letter reaches her: a
 # blocked letter is logged and filed under letters/blocked/, and the
 # inbox never sees it.
@@ -223,8 +334,10 @@ def submit_letter(sender, text, when=None):
     Blocked: {"delivered": False, "category": ..., "message": ...} —
     the letter is not delivered, not stored in the inbox, and she
     never knows it existed beyond the journal's category line.
-    Delivered: {"delivered": True, "file": ...} — the letter waits in
-    the player inbox for her next reading pass.
+    Delivered: {"delivered": True, "file": ..., "request_id": ...} —
+    the letter waits in the player inbox for her next reading pass.
+    The inbox filename IS the request ID (Avery correction 2): it keys
+    the visit receipt, the reply, and every journal row for the letter.
     """
     config.ensure_dirs()
     sender = _clean_sender(sender)
@@ -259,11 +372,18 @@ def submit_letter(sender, text, when=None):
     stamp = (when or now_iso()).replace(":", "").replace("-", "")
     fname = f"{stamp}_{sender}.json"
     path = os.path.join(config.player_inbox_dir(), fname)
+    suffix = 2
+    while os.path.exists(path):
+        fname = f"{stamp}_{sender}_{suffix}.json"
+        path = os.path.join(config.player_inbox_dir(), fname)
+        suffix += 1
+    request_id = fname
     with open(path, "w") as f:
         json.dump({"from": sender, "text": text.strip(),
-                   "at": when or now_iso()}, f)
-    journal("player_letter_submitted", sender=sender, file=fname)
-    return {"delivered": True, "file": fname}
+                   "at": when or now_iso(), "request_id": request_id}, f)
+    journal("player_letter_submitted", sender=sender, file=fname,
+            request_id=request_id)
+    return {"delivered": True, "file": fname, "request_id": request_id}
 
 
 # ---------------------------------------------------------------------
@@ -291,7 +411,7 @@ def _topic_words(text):
 
 
 def compose_reply(sender, text, place_label=None, dest=None,
-                  visit_status=None):
+                  visit_status=None, request_id=None):
     """Compose her letter back: fixed templates, her register, no draws.
 
     The reply names what was asked and what she did about it; a letter
@@ -301,12 +421,20 @@ def compose_reply(sender, text, place_label=None, dest=None,
     `visit_status` is what the diary supports, never the request
     alone: "visited" (the visit is journaled) earns "so I went";
     "already_there" says she was already there; anything else —
-    "deferred", or no status at all — says she has not gone yet and
-    will go. A composer handed a place but no journaled visit must
-    not claim one (Avery's check, 2026-12-16).
+    "deferred", or no status at all — says plainly that she hasn't
+    gone, and does not promise a future visit or describe one as
+    queued (no visit is queued in code). A composer handed a place
+    but no journaled visit must not claim one (Avery's check,
+    2026-12-16; Avery correction 2, 2026-12-17).
+
+    `request_id` (the letter's inbox filename) is named in the reply
+    so the reply, the visit receipt, and the journal rows for the
+    letter all carry the same key (Avery correction 2).
     """
     lines = [f"Dear {sender},", ""]
     lines.append("Your letter came under my door, and I read it twice through.")
+    if request_id:
+        lines.append(f"This answers your letter {request_id}.")
     if place_label:
         visit = _VISIT_LINES.get(dest, "")
         if visit_status == "visited":
@@ -319,9 +447,10 @@ def compose_reply(sender, text, place_label=None, dest=None,
             )
         else:
             lines.append(
-                f"You asked me to visit {place_label}. I have not "
-                "gone yet, but I will — your letter is on my table, "
-                "and I keep my errands."
+                f"You asked me to visit {place_label}. "
+                f"{DEFERRED_WORDING} I have not gone yet, and no "
+                "visit is queued for later — your letter is on my "
+                "table, and I won't claim a trip I have not made."
             )
     topics = _topic_words(text)
     if place_label:
@@ -347,7 +476,7 @@ def compose_reply(sender, text, place_label=None, dest=None,
     return "\n".join(lines)
 
 
-def _seal_reply(aethel, body, sender, source_file):
+def _seal_reply(aethel, body, sender, source_file, request_id=None):
     """Seal a reply into the outbox exactly as express() seals a piece.
 
     One pass can answer several letters at the same tick, where
@@ -375,18 +504,21 @@ def _seal_reply(aethel, body, sender, source_file):
         sender=sender,
         file=fname,
         in_reply_to=source_file,
+        request_id=request_id if request_id is not None else source_file,
         text=body[:300],
     )
     return fname
 
 
-def _visit_in_diary(n, sender, dest):
+def _visit_in_diary(n, sender, dest, request_id=None):
     """True when the diary itself records this visit.
 
     The reply's claim is keyed off this, not off the request or the
     move: a `player_letter_visit` row at this tick, from this sender,
-    to this destination. If the diary cannot be read, the answer is
-    no — an unverifiable visit is not claimed.
+    to this destination, for this request ID (Avery correction 2:
+    when a request ID is supplied, a visit journaled for a different
+    letter does not count). If the diary cannot be read, the answer
+    is no — an unverifiable visit is not claimed.
     """
     try:
         rows = get_store().recent(events=["player_letter_visit"], limit=50)
@@ -395,20 +527,28 @@ def _visit_in_diary(n, sender, dest):
     return any(
         tick == n and payload.get("destination") == dest
         and payload.get("sender") == sender
+        and (request_id is None or payload.get("request_id") == request_id)
         for tick, _event, payload in rows
     )
 
 
-def _visit_for_letter(aethel, sender, dest, place_label, n):
+def _visit_for_letter(aethel, sender, dest, place_label, n,
+                      request_id=None):
     """Move her for a player's letter and journal the visit.
 
     Returns "visited", "already_there", or "deferred". The move
     mirrors `_pursue_intention`'s crossroads step; any failure in it
     rolls her location back and journals the deferral instead, so
-    the reply can say honestly that she has not gone yet. A move
+    the reply can say honestly that she hasn't gone. A move
     that completes is still only "visited" once the diary holds
-    the entry (see `_visit_in_diary`).
+    the entry (see `_visit_in_diary`). Every outcome writes the
+    durable visit receipt keyed by `request_id` (Avery correction
+    2): arrived=True only for a visit that actually occurred, so
+    the arrival stays visible in the private player view after
+    she has moved on from the place.
     """
+    if request_id is None:
+        request_id = ""
     if aethel.location == dest:
         journal(
             "player_letter_visit",
@@ -417,13 +557,18 @@ def _visit_for_letter(aethel, sender, dest, place_label, n):
             destination=dest,
             place=place_label,
             already_there=True,
+            request_id=request_id,
         )
         aethel.say(
             f"{sender} asks me to visit {place_label}, and I am "
             "already here. I stay a while longer, on purpose."
         )
-        if _visit_in_diary(n, sender, dest):
+        if _visit_in_diary(n, sender, dest, request_id=request_id):
+            _write_visit_receipt(request_id, sender, dest, place_label,
+                                 n, "already_there")
             return "already_there"
+        _write_visit_receipt(request_id, sender, dest, place_label,
+                             n, "deferred")
         return "deferred"
     previous = aethel.location
     try:
@@ -445,6 +590,7 @@ def _visit_for_letter(aethel, sender, dest, place_label, n):
             destination=dest,
             place=place_label,
             already_there=False,
+            request_id=request_id,
         )
     except Exception as exc:
         aethel.location = previous
@@ -455,9 +601,14 @@ def _visit_for_letter(aethel, sender, dest, place_label, n):
             destination=dest,
             place=place_label,
             reason=type(exc).__name__,
+            request_id=request_id,
         )
+        _write_visit_receipt(request_id, sender, dest, place_label,
+                             n, "deferred")
         return "deferred"
-    if _visit_in_diary(n, sender, dest):
+    if _visit_in_diary(n, sender, dest, request_id=request_id):
+        _write_visit_receipt(request_id, sender, dest, place_label,
+                             n, "visited")
         return "visited"
     journal(
         "player_letter_visit_deferred",
@@ -466,7 +617,10 @@ def _visit_for_letter(aethel, sender, dest, place_label, n):
         destination=dest,
         place=place_label,
         reason="visit_not_in_diary",
+        request_id=request_id,
     )
+    _write_visit_receipt(request_id, sender, dest, place_label,
+                         n, "deferred")
     return "deferred"
 
 
@@ -485,6 +639,9 @@ def process_player_letters(aethel):
         path = os.path.join(inbox, fname)
         if not os.path.isfile(path) or not fname.endswith(".json"):
             continue
+        # The inbox filename is the request ID (Avery correction 2);
+        # a stored request_id that disagrees with it does not win.
+        request_id = fname
         try:
             with open(path) as f:
                 letter = json.load(f)
@@ -503,13 +660,15 @@ def process_player_letters(aethel):
                 category=check.category,
                 sender=sender,
                 at_inbox=True,
+                request_id=request_id,
             )
             results.append({"file": fname, "status": "blocked",
-                            "category": check.category})
+                            "category": check.category,
+                            "request_id": request_id})
             continue
 
         journal("player_letter_received", n=n, sender=sender,
-                text=text[:300])
+                text=text[:300], request_id=request_id)
         aethel.say(
             f"A letter slides under my door — not Donald's hand this "
             f"time. It is signed {sender}. I read it standing up."
@@ -522,14 +681,19 @@ def process_player_letters(aethel):
         dest = find_place_request(text)
         place_label = None
         visit_status = None
+        receipt_file = None
         if dest:
             place_label = aethel._place_label(dest)
             visit_status = _visit_for_letter(
-                aethel, sender, dest, place_label, n
+                aethel, sender, dest, place_label, n,
+                request_id=request_id,
             )
+            receipt_file = os.path.basename(
+                visit_receipt_path(request_id))
 
         body = compose_reply(sender, text, place_label, dest,
-                             visit_status=visit_status)
+                             visit_status=visit_status,
+                             request_id=request_id)
         out_check = check_letter(body)
         if not out_check.allowed:
             # Her own words should never trip this; if a template ever
@@ -540,19 +704,30 @@ def process_player_letters(aethel):
                 n=n,
                 category=out_check.category,
                 term=out_check.term,
+                request_id=request_id,
             )
             body = (
                 f"Dear {sender},\n\nYour letter came under my door, and "
-                "I read it twice through. Write again, when you like. "
+                f"I read it twice through. This answers your letter "
+                f"{request_id}. Write again, when you like. "
                 "The postbox is patient, and I am learning to be.\n\n"
                 "— Aethel"
             )
-        reply_file = _seal_reply(aethel, body, sender, fname)
+        reply_file = _seal_reply(aethel, body, sender, fname,
+                                 request_id=request_id)
+        if dest:
+            # Key the receipt to the sealed reply as well, so the
+            # arrival record, the reply, and the letter share one ID.
+            _write_visit_receipt(request_id, sender, dest, place_label,
+                                 n, visit_status, reply_file=reply_file,
+                                 emit_journal=False)
         os.rename(path, os.path.join(config.player_read_dir(), fname))
         results.append({
             "file": fname,
+            "request_id": request_id,
             "status": "answered",
             "reply_file": reply_file,
+            "visit_receipt_file": receipt_file,
             "visited": dest if visit_status in ("visited", "already_there") else None,
             "visit_status": visit_status,
         })

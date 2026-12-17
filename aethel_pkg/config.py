@@ -102,6 +102,18 @@ def player_read_dir():
     return os.path.join(letters_dir(), "player_read")
 
 
+def player_visits_dir():
+    """Durable per-letter visit receipts (Avery correction 2, #40).
+
+    One JSON receipt per request ID, written when a place request is
+    processed. This is the playtest data area the private player view
+    (the player_letters CLI ``visits`` command) reads, so a player can
+    see that she arrived at the requested place for their letter even
+    after she has moved on to somewhere else by the end of the tick.
+    """
+    return os.path.join(letters_dir(), "player_visits")
+
+
 def player_blocked_dir():
     """Records of player letters the PG-13 filter turned away."""
     return os.path.join(letters_dir(), "blocked")
@@ -132,6 +144,7 @@ def ensure_dirs():
         outbox_dir(),
         player_inbox_dir(),
         player_read_dir(),
+        player_visits_dir(),
         player_blocked_dir(),
         schoolhouse_lessons_dir(),
     ):
