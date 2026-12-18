@@ -45,11 +45,20 @@ os.environ.setdefault("AETHEL_HOME", STAGING_HOME)
 def cmd_send(args):
     from aethel_pkg.player_letters import submit_letter
 
-    result = submit_letter(args.sender, args.text)
+    result = submit_letter(args.sender, args.text,
+                           send_key=getattr(args, "send_key", None))
     if result["delivered"]:
-        print(f"Delivered. She will read it on the next run: {result['file']}")
+        if result.get("duplicate"):
+            print("Already sent: this is a retry, so the original "
+                  "request was returned and no second letter was "
+                  f"queued: {result['file']}")
+        else:
+            print(f"Delivered. She will read it on the next run: {result['file']}")
         print(f"Request ID: {result['request_id']}")
         return 0
+    if result.get("duplicate"):
+        print("(a retry of a letter already turned away; no second "
+              "record was filed)")
     print(result["message"])
     print(f"(turned away: {result['category']})")
     return 1
@@ -192,6 +201,10 @@ def main(argv=None):
     s = sub.add_parser("send", help="send Aethel a letter (filter runs first)")
     s.add_argument("text")
     s.add_argument("--from", dest="sender", default="friend")
+    s.add_argument("--send-key", dest="send_key", default=None,
+                   help="stable per-send idempotency key: retrying a "
+                        "send with the same key returns the original "
+                        "request instead of queueing a second letter")
     s.set_defaults(fn=cmd_send)
 
     r = sub.add_parser("run", help="she reads waiting letters and answers")

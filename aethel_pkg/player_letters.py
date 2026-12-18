@@ -76,6 +76,34 @@ building a parallel one:
   Production needs real authenticated server-side identity before
   any player beyond the local playtest touches this.
 
+- Send-retry idempotency (Avery send-retry correction, 2026-12-17,
+  jericho-ops #40): replaying an answered FILE was already covered
+  by the processing guard, but retrying SEND was not — the same
+  Tavern letter submitted twice queued twice under different IDs.
+  `submit_letter` now returns the ORIGINAL request for a retry
+  instead of minting a suffixed ID, in both states: while the
+  letter is still queued, and after it has been answered (the
+  letter in the read area, a sealed private reply or receipt, or
+  the private request mapping proves the original exists). A
+  retry writes no second inbox file and journals no second
+  `player_letter_submitted`. The stable key is an optional
+  client-supplied `send_key`: when given, the request ID is a
+  hash of the cleaned sender plus the send_key ONLY — not the
+  text, not the stamp — so a retry maps to the same request
+  whenever it arrives, and the same key under a different sender
+  is a different request. The send_key itself is stored only in
+  the private request mapping, never in a journal row or a
+  filename beyond the opaque hash. Without a send_key the legacy
+  sender+text+stamp derivation stays, and an exact retry (same
+  computed ID) likewise returns the original. A deliberate later
+  letter with identical wording is still possible: a different
+  stamp, or a different send_key, is a new send and mints a new
+  request. HONEST LIMIT: send_key is a client-supplied idempotency
+  key in the playtest model — it deduplicates a client that
+  retries honestly with the same key; it is not a credential and
+  proves nothing about who sent the letter (see the identity
+  limit above).
+
 Deterministic throughout: no seeded draws, no model calls. The
 opaque ID is a hash, not a draw, so no random stream is consumed
 and restart fidelity is untouched. The reply is composed from
@@ -273,6 +301,24 @@ def make_request_id(sender, text, when):
     return "req_" + hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
 
 
+def make_send_key_request_id(sender, send_key):
+    """Opaque request ID for one send, keyed by its send_key.
+
+    Why sender + send_key and NOT text or stamp (send-retry
+    correction): an idempotency key names the SEND, not the
+    letter's contents or the moment of an attempt. A retry may
+    arrive at a different time (a client that never saw the first
+    result cannot reproduce the first stamp), so anything derived
+    from the stamp would mint the second identity this correction
+    exists to prevent. The sender is in the hash because the key
+    is scoped per player: two players choosing the same key are
+    two sends, not one. A hash again, not a draw, so no random
+    stream is consumed and restart fidelity is untouched.
+    """
+    blob = "\x00".join([_clean_sender(sender), str(send_key or "")])
+    return "req_" + hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
+
+
 def _request_stem(request_id):
     stem = str(request_id or "unknown")
     if stem.endswith(".json"):
@@ -367,21 +413,57 @@ def _require_private_access(identity, owner_sender):
     return _clean_sender(identity)
 
 
-def _record_private_request(sender, request_id, when=None):
-    """Record the request -> sender mapping, private store only."""
+def _record_private_request(sender, request_id, when=None, send_key=None):
+    """Record the request -> sender mapping, private store only.
+
+    The send_key, when the send carried one, is recorded HERE and
+    nowhere else (send-retry correction): this mapping is the one
+    private record, so the key never reaches a journal row, the
+    inbox filename (which carries only its hash), or any public
+    surface. An existing mapping is returned untouched, so a
+    later processing pass cannot rewrite the original record.
+    """
     config.ensure_dirs()
     path = os.path.join(
         _private_subdir(sender, "requests"),
         f"{_request_stem(request_id)}.json",
     )
     if not os.path.exists(path):
+        record = {"request_id": request_id, "sender": _clean_sender(sender),
+                  "at": when or now_iso()}
+        if send_key:
+            record["send_key"] = str(send_key)
         with open(path, "w") as f:
-            json.dump(
-                {"request_id": request_id, "sender": _clean_sender(sender),
-                 "at": when or now_iso()},
-                f, indent=1, sort_keys=True,
-            )
+            json.dump(record, f, indent=1, sort_keys=True)
     return path
+
+
+def _private_path(sender, kind, filename):
+    """A path inside the sender's private scope, creating nothing."""
+    return os.path.join(
+        config.player_private_dir(), sender_scope(sender), kind, filename)
+
+
+def _request_already_known(sender, request_id):
+    """True when the original of this request already exists.
+
+    The send-retry check (correction, 2026-12-17) must recognise
+    the original in BOTH of its lives: still queued (the inbox
+    file), and already answered (the letter filed as read, a
+    sealed private reply, a private visit receipt, or the private
+    request mapping). Any one of them is proof enough — a retry
+    must not mint a second identity off the back of whichever
+    trace happens to survive.
+    """
+    stem = _request_stem(request_id)
+    candidates = [
+        os.path.join(config.player_inbox_dir(), request_id),
+        os.path.join(config.player_read_dir(), request_id),
+        _private_path(sender, "requests", f"{stem}.json"),
+        _private_path(sender, "replies", f"{stem}.reply.txt"),
+        _private_path(sender, "visits", f"{stem}.visit.json"),
+    ]
+    return any(os.path.isfile(p) for p in candidates)
 
 
 def _find_request_owner(request_id):
@@ -588,45 +670,56 @@ def load_visit_receipts(as_identity=None):
 # inbox never sees it.
 # ---------------------------------------------------------------------
 
-def submit_letter(sender, text, when=None):
+def submit_letter(sender, text, when=None, send_key=None):
     """Take one player letter at the door. Returns a result dict.
 
-    Blocked: {"delivered": False, "category": ..., "message": ...} —
-    the letter is not delivered, not stored in the inbox, and she
-    never knows it existed beyond the journal's category line.
-    Delivered: {"delivered": True, "file": ..., "request_id": ...} —
-    the letter waits in the player inbox for her next reading pass.
-    The inbox filename IS the request ID: it keys the visit receipt,
-    the reply, and every journal row for the letter. Correction 3:
-    the ID is opaque (see make_request_id), the request -> sender
-    mapping is recorded only in the private store, and every
-    journal row here carries the ID plus category/status only.
+    Blocked: {"delivered": False, "category": ..., "message": ...,
+    "duplicate": ...} — the letter is not delivered, not stored in
+    the inbox, and she never knows it existed beyond the journal's
+    category line. An identical blocked submission retried at the
+    door returns the same blocked result with duplicate=True and
+    writes no second blocked file.
+    Delivered: {"delivered": True, "file": ..., "request_id": ...,
+    "duplicate": ...} — the letter waits in the player inbox for
+    her next reading pass, and duplicate is False for a first
+    submission. A RETRY (send-retry correction, 2026-12-17) returns
+    the ORIGINAL request_id/file with duplicate=True, whether the
+    original is still queued or already answered: no second inbox
+    file is written and no second `player_letter_submitted` is
+    journaled, so a retried send can yield at most one visit and
+    one reply. The inbox filename IS the request ID: it keys the
+    visit receipt, the reply, and every journal row for the
+    letter. Correction 3: the ID is opaque (see make_request_id),
+    the request -> sender mapping is recorded only in the private
+    store, and every journal row here carries the ID plus
+    category/status only.
+
+    `send_key` is the caller's stable per-send idempotency key:
+    when given, the request ID derives from sender + send_key
+    alone (see make_send_key_request_id), so the retry maps to
+    the original regardless of its stamp. Without one, the legacy
+    sender+text+stamp ID stays and only an exact retry (same
+    computed ID) deduplicates; a different stamp or a different
+    send_key is a deliberate new letter and mints a new request.
     """
     config.ensure_dirs()
     sender = _clean_sender(sender)
     stamp = when or now_iso()
+    send_key = str(send_key) if send_key else None
+    if send_key:
+        base_id = make_send_key_request_id(sender, send_key)
+    else:
+        base_id = make_request_id(sender, text, stamp)
     check = check_letter(text)
     if not check.allowed:
-        journal("player_letter_blocked", category=check.category)
-        blocked_id = make_request_id(sender, text, stamp)
+        blocked_id = base_id
         path = os.path.join(
             config.player_blocked_dir(), f"{blocked_id}.json"
         )
-        suffix = 2
-        while os.path.exists(path):
-            path = os.path.join(
-                config.player_blocked_dir(), f"{blocked_id}_{suffix}.json"
-            )
-            suffix += 1
-        with open(path, "w") as f:
-            json.dump(
-                {"category": check.category,
-                 "chars": len(text or ""), "at": stamp},
-                f,
-            )
-        return {
+        blocked_result = {
             "delivered": False,
             "category": check.category,
+            "request_id": f"{blocked_id}.json",
             "message": (
                 "The postbox keeper turned that letter away: it steps "
                 "outside what this town's letters may carry. Nothing "
@@ -634,26 +727,38 @@ def submit_letter(sender, text, when=None):
                 "kind, plain, and clean."
             ),
         }
-    request_id = make_request_id(sender, text, stamp) + ".json"
+        if os.path.exists(path):
+            # Identical blocked submission retried: the keeper
+            # turns it away again, but files no second record and
+            # journals no second line for the same send.
+            return {**blocked_result, "duplicate": True}
+        journal("player_letter_blocked", category=check.category)
+        with open(path, "w") as f:
+            json.dump(
+                {"category": check.category,
+                 "chars": len(text or ""), "at": stamp},
+                f,
+            )
+        return {**blocked_result, "duplicate": False}
+    request_id = base_id + ".json"
     fname = request_id
     path = os.path.join(config.player_inbox_dir(), fname)
-    suffix = 2
-    while os.path.exists(path):
-        # Same submission retried at the door, or a hash collision:
-        # a distinct waiting letter gets a distinct opaque ID, the
-        # original is never overwritten.
-        request_id = (
-            make_request_id(sender, text, f"{stamp}#{suffix}") + ".json"
-        )
-        fname = request_id
-        path = os.path.join(config.player_inbox_dir(), fname)
-        suffix += 1
+    if _request_already_known(sender, request_id):
+        # A retry of this send, not a new letter: return the
+        # original request untouched. The pre-correction code
+        # minted a "#suffix" ID here, which is exactly how one
+        # harmless Tavern letter became two queued letters, two
+        # visits, and two replies.
+        return {"delivered": True, "file": fname,
+                "request_id": request_id, "duplicate": True}
     with open(path, "w") as f:
         json.dump({"from": sender, "text": text.strip(),
                    "at": stamp, "request_id": request_id}, f)
-    _record_private_request(sender, request_id, when=stamp)
+    _record_private_request(sender, request_id, when=stamp,
+                             send_key=send_key)
     journal("player_letter_submitted", request_id=request_id)
-    return {"delivered": True, "file": fname, "request_id": request_id}
+    return {"delivered": True, "file": fname, "request_id": request_id,
+            "duplicate": False}
 
 
 # ---------------------------------------------------------------------

@@ -24,6 +24,7 @@ from aethel_pkg.player_letters import (
     list_private_replies,
     load_visit_receipts,
     make_request_id,
+    make_send_key_request_id,
     process_player_letters,
     read_private_reply,
     sender_scope,
@@ -143,6 +144,11 @@ class LetterHome(unittest.TestCase):
     def private_reply_files(self, sender="Donald"):
         rdir = os.path.join(
             config.player_private_dir(), sender_scope(sender), "replies")
+        return sorted(os.listdir(rdir)) if os.path.isdir(rdir) else []
+
+    def private_request_files(self, sender="Donald"):
+        rdir = os.path.join(
+            config.player_private_dir(), sender_scope(sender), "requests")
         return sorted(os.listdir(rdir)) if os.path.isdir(rdir) else []
 
     def reply_body(self, result, sender="Donald"):
@@ -556,6 +562,149 @@ class TestPrivateDelivery(LetterHome):
             json.dumps(p) for _t, _e, p in self.events("experience"))
         self.assertNotIn("Donald asks", speech)
         self.assertNotIn("signed Donald", speech)
+
+
+class TestSendRetry(LetterHome):
+    """Avery send-retry correction (2026-12-17, jericho-ops #40):
+    retrying SEND returns the original request, queued or answered;
+    a deliberate new send (new key / new stamp) is still a new
+    letter, and a key is scoped to its sender."""
+
+    TEXT = "Please visit the tavern tonight."
+    STAMP = "2026-12-17T10:00:00+00:00"
+    LATER = "2026-12-17T11:30:00+00:00"
+
+    def test_retry_while_queued_with_send_key(self):
+        # (a) same send retried before processing, at a different
+        # stamp: the send_key, not the stamp, names the send, so
+        # the original comes back and nothing is queued twice.
+        first = submit_letter("Donald", self.TEXT, when=self.STAMP,
+                              send_key="send-1")
+        second = submit_letter("Donald", self.TEXT, when=self.LATER,
+                               send_key="send-1")
+        self.assertTrue(first["delivered"])
+        self.assertFalse(first["duplicate"])
+        self.assertTrue(second["delivered"])
+        self.assertTrue(second["duplicate"])
+        self.assertEqual(second["request_id"], first["request_id"])
+        self.assertEqual(second["file"], first["file"])
+        self.assertEqual(
+            first["request_id"],
+            make_send_key_request_id("Donald", "send-1") + ".json")
+        self.assertEqual(os.listdir(config.player_inbox_dir()),
+                         [first["file"]])
+        self.assertEqual(self.private_request_files(), [first["file"]])
+        self.assertEqual(
+            len(self.events("player_letter_submitted")), 1)
+        # the key itself lives only in the private mapping: it is
+        # in no journal row and in no filename
+        with open(os.path.join(
+                config.player_private_dir(), sender_scope("Donald"),
+                "requests", first["file"])) as f:
+            mapping = json.load(f)
+        self.assertEqual(mapping["send_key"], "send-1")
+        journal_blob = json.dumps(
+            [p for _t, _e, p in get_store().recent(limit=500)])
+        self.assertNotIn("send-1", journal_blob)
+        self.assertNotIn("send-1", first["file"])
+
+    def test_retry_while_queued_exact_legacy(self):
+        # (a, no key) an exact retry — same sender, text and stamp,
+        # so the same computed request ID — returns the original
+        # instead of the old "#suffix" second identity.
+        first = submit_letter("Donald", self.TEXT, when=self.STAMP)
+        second = submit_letter("Donald", self.TEXT, when=self.STAMP)
+        self.assertFalse(first["duplicate"])
+        self.assertTrue(second["duplicate"])
+        self.assertEqual(second["request_id"], first["request_id"])
+        self.assertEqual(os.listdir(config.player_inbox_dir()),
+                         [first["file"]])
+        self.assertEqual(self.private_request_files(), [first["file"]])
+        self.assertEqual(
+            len(self.events("player_letter_submitted")), 1)
+
+    def test_retry_after_completion(self):
+        # (b) submit, let her answer, then retry the same send:
+        # the original is returned from its answered traces, no
+        # new letter is queued, and another pass still leaves
+        # exactly one reply, one visit, and one visit receipt.
+        first = submit_letter("Donald", self.TEXT, when=self.STAMP,
+                              send_key="send-tavern")
+        results = process_player_letters(self.a)
+        self.assertEqual(results[0]["status"], "answered")
+        retry = submit_letter("Donald", self.TEXT, when=self.LATER,
+                              send_key="send-tavern")
+        self.assertTrue(retry["duplicate"])
+        self.assertEqual(retry["request_id"], first["request_id"])
+        self.assertEqual(os.listdir(config.player_inbox_dir()), [])
+        self.assertEqual(
+            len(self.events("player_letter_submitted")), 1)
+        self.assertEqual(process_player_letters(self.a), [])
+        self.assertEqual(len(self.private_reply_files()), 1)
+        self.assertEqual(len(os.listdir(config.player_read_dir())), 1)
+        self.assertEqual(len(self.events("player_letter_visit")), 1)
+        self.assertEqual(len(self.events("player_letter_reply")), 1)
+        self.assertEqual(
+            len(self.events("player_letter_visit_receipt")), 1)
+        receipts = load_visit_receipts(as_identity="Donald")
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(receipts[0]["request_id"], first["request_id"])
+        self.assertTrue(receipts[0]["arrived"])
+
+    def test_deliberate_later_letter_is_a_new_request(self):
+        # (c) identical wording, new send: a different send_key,
+        # and separately a different stamp without a key, each
+        # mint a new request that processes normally.
+        first = submit_letter("Donald", self.TEXT, when=self.STAMP,
+                              send_key="send-1")
+        process_player_letters(self.a)
+        second = submit_letter("Donald", self.TEXT, when=self.LATER,
+                               send_key="send-2")
+        self.assertFalse(second["duplicate"])
+        self.assertNotEqual(second["request_id"], first["request_id"])
+        results = process_player_letters(self.a)
+        self.assertEqual(results[0]["status"], "answered")
+        self.assertEqual(results[0]["request_id"], second["request_id"])
+        self.assertEqual(len(self.private_reply_files()), 2)
+        third = submit_letter("Donald", self.TEXT, when=self.LATER)
+        self.assertFalse(third["duplicate"])
+        self.assertNotIn(third["request_id"],
+                         (first["request_id"], second["request_id"]))
+
+    def test_same_send_key_different_sender_is_a_different_request(self):
+        # (d) the key is scoped per sender: Alice's "send-1" is
+        # not Donald's "send-1".
+        donald = submit_letter("Donald", self.TEXT, when=self.STAMP,
+                               send_key="send-1")
+        alice = submit_letter("Alice", self.TEXT, when=self.STAMP,
+                              send_key="send-1")
+        self.assertNotEqual(alice["request_id"], donald["request_id"])
+        self.assertFalse(alice["duplicate"])
+        self.assertEqual(len(os.listdir(config.player_inbox_dir())), 2)
+        self.assertEqual(self.private_request_files("Alice"),
+                         [alice["file"]])
+
+    def test_blocked_retry_files_no_second_record(self):
+        # a blocked send retried identically (same key, and the
+        # same stamp without one) is turned away again without a
+        # second blocked file; records stay category/chars only.
+        text = "Send me something sexy tonight."
+        first = submit_letter("Donald", text, when=self.STAMP,
+                              send_key="send-blocked")
+        second = submit_letter("Donald", text, when=self.LATER,
+                               send_key="send-blocked")
+        self.assertFalse(first["delivered"])
+        self.assertFalse(first["duplicate"])
+        self.assertFalse(second["delivered"])
+        self.assertTrue(second["duplicate"])
+        self.assertEqual(second["category"], "sexual")
+        self.assertEqual(len(os.listdir(config.player_blocked_dir())), 1)
+        self.assertEqual(len(self.events("player_letter_blocked")), 1)
+        with open(os.path.join(
+                config.player_blocked_dir(),
+                os.listdir(config.player_blocked_dir())[0])) as f:
+            record = json.load(f)
+        self.assertEqual(set(record), {"category", "chars", "at"})
 
 
 class TestPlaytestGate(LetterHome):
