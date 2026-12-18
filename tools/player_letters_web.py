@@ -286,6 +286,40 @@ class Handler(BaseHTTPRequestHandler):
             reply_block = f"<ul>{reply_html}</ul>"
         else:
             reply_block = "<p>No replies yet.</p>"
+        if receipts:
+            arrival_items = []
+            for r in receipts:
+                place = html.escape(str(r.get("place")))
+                status = html.escape(str(r.get("status")))
+                arrived = bool(r.get("arrived"))
+                request_id = html.escape(str(r.get("request_id")))
+                receipt_message = html.escape(str(r.get("message", "")))
+                if arrived:
+                    steps = (
+                        f"<li>Letter received (request {request_id})</li>"
+                        f"<li>She set out for {place}.</li>"
+                        f"<li>She arrived at {place}.</li>"
+                    )
+                    arrived_line = "arrived: True"
+                else:
+                    steps = (
+                        f"<li>Letter received (request {request_id})</li>"
+                        f"<li>She has not arrived at {place}: "
+                        "not arrived.</li>"
+                    )
+                    arrived_line = "arrived: False (not arrived)"
+                arrival_items.append(
+                    '<div class="arrival">'
+                    f"<p><strong>{place}</strong> ({status}, "
+                    f"{arrived_line})</p>"
+                    f"<ol>{steps}</ol>"
+                    f"<p>{receipt_message}</p>"
+                    f"<small>request {request_id}</small>"
+                    "</div>"
+                )
+            arrival_block = "".join(arrival_items)
+        else:
+            arrival_block = "<p>No arrivals in town yet.</p>"
         message_block = (
             f'<p class="message">{html.escape(message)}</p>'
             if message else ""
@@ -313,10 +347,8 @@ changes nothing.</p>
 value="{html.escape(session.send_key)}">
 <p><button type="submit">Send the letter</button></p>
 </form>
-<h2>Her reading pass</h2>
-<form method="post" action="/read">
-<p><button type="submit">She reads her letters</button></p>
-</form>
+<h2>Arrival in town</h2>
+{arrival_block}
 <h2>Your visit receipts</h2>
 {receipt_block}
 <h2>Her replies to you</h2>
@@ -394,18 +426,32 @@ value="{html.escape(session.send_key)}">
                     "and no second letter was queued."
                 )
             else:
+                # Avery correction 1 (jericho-ops #40, comment
+                # 7848549990): sending drives her reading pass from
+                # the isolated heartbeat automatically, so the
+                # player sees the trip without running the
+                # processor. The pass is idempotent: the inbox is
+                # drained by the first pass and a replayed pass
+                # cannot seal a second reply or receipt.
+                self._run_reading_pass()
                 message = (
-                    "Delivered. She will read it when you ask her to "
-                    f"read her letters. (Request {result['request_id']}.)"
+                    "Delivered and read. She has read your letter; "
+                    "her arrival in town and her reply are below. "
+                    f"(Request {result['request_id']}.)"
                 )
         else:
             message = result["message"]
         self._send_html(session, self._home_page(session, message),
                         fresh_cookie=fresh)
 
-    def _handle_read(self, session, fresh):
-        # Build her exactly as the CLI's `run` command does
-        # (player_letters.py cmd_run), in this isolated home only.
+    def _run_reading_pass(self):
+        """Run her reading pass in the isolated home.
+
+        This is the exact Aethel-building code path formerly only
+        in _handle_read: build her exactly as the CLI's `run`
+        command does (player_letters.py cmd_run), in this isolated
+        home only, and process waiting player letters.
+        """
         from town_pkg.town import Town
 
         from aethel_pkg import config
@@ -426,6 +472,12 @@ value="{html.escape(session.send_key)}">
             )
             results = process_player_letters(aethel)
             aethel.save()
+        return results
+
+    def _handle_read(self, session, fresh):
+        # Internal manual re-check route only; the page no longer
+        # asks the player to run the processor (correction 1).
+        results = self._run_reading_pass()
         if results:
             message = (
                 f"She read {len(results)} letter(s). Your receipts "

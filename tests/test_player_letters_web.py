@@ -146,18 +146,21 @@ class TestIdentity(WebHome):
         _c2, identity2, _k2 = self.new_session(path="/?as=Alice")
         self.assertTrue(identity2.startswith("player-"))
         self.assertNotEqual(identity2, "Alice")
-        # and a forged sender on SEND does not reach the queued
-        # letter: the inbox file names the session identity
+        # and a forged sender on SEND does not reach the letter:
+        # the stored letter (now in the read area, because the
+        # send auto-ran her reading pass) names the session
+        # identity, not the forged name
         _c, _i, key = self.new_session()
         cookie3, identity3, key3 = _c, _i, key
         status, _h, _b = self.send_letter(
             cookie3, key3, **{"from": "Alice", "as": "Alice",
                               "sender": "Alice"})
         self.assertEqual(status, 200)
-        files = self.inbox_files()
+        read_dir = os.path.join(self.home, "letters", "player_read")
+        files = sorted(os.listdir(read_dir)) \
+            if os.path.isdir(read_dir) else []
         self.assertEqual(len(files), 1)
-        with open(os.path.join(
-                self.home, "letters", "player_inbox", files[0])) as f:
+        with open(os.path.join(read_dir, files[0])) as f:
             stored = json.load(f)
         self.assertEqual(stored["from"], identity3)
 
@@ -187,7 +190,9 @@ class TestFlows(WebHome):
             note="The lamps were lit early tonight.")
         self.assertEqual(status, 200)
         self.assertIn("Delivered", body)
-        self.assertEqual(len(self.inbox_files()), 1)
+        # Correction 1: the send itself ran her reading pass, so
+        # the letter is already read with no POST to /read.
+        self.assertEqual(self.inbox_files(), [])
         status, _h, _b = self.read_letters(cookie)
         self.assertEqual(status, 200)
         self.assertEqual(self.inbox_files(), [])
@@ -229,6 +234,62 @@ class TestFlows(WebHome):
         self.assertEqual(self.private_files(".visit.json"), [])
 
 
+class TestArrivalPanel(WebHome):
+    """Avery correction 1 (comment 7848549990): let the player
+    see the trip, driven by the send itself, not a processor
+    button."""
+
+    def test_send_shows_arrival_without_read_post(self):
+        cookie, _identity, key = self.new_session()
+        # the page must not ask the player to run the processor
+        _s, _h, home = self.request("GET", "/", cookie=cookie)
+        self.assertNotIn("She reads her letters", home)
+        self.assertNotIn("Her reading pass", home)
+        status, _h, body = self.send_letter(
+            cookie, key, place="tavern", topic="the garden")
+        self.assertEqual(status, 200)
+        # NO POST to /read was made: the returned page already
+        # shows the arrival panel for this session's own receipt.
+        self.assertIn("Arrival in town", body)
+        arrival = body.split("Arrival in town", 1)[1]
+        self.assertIn("the Tavern", arrival)
+        self.assertIn("arrived: True", arrival)
+        self.assertIn("She arrived at the Tavern", arrival)
+        self.assertIn("I went to the Tavern", arrival)
+        request_id = REQUEST_RE.search(body).group(0)
+        self.assertIn(request_id, arrival)
+        self.assertEqual(self.inbox_files(), [])
+        self.assertEqual(len(self.private_files(".reply.txt")), 1)
+        self.assertEqual(len(self.private_files(".visit.json")), 1)
+
+    def test_second_session_does_not_see_first_arrival(self):
+        cookie_a, _identity_a, key_a = self.new_session()
+        status, _h, body_a = self.send_letter(
+            cookie_a, key_a, place="tavern")
+        self.assertEqual(status, 200)
+        request_id = REQUEST_RE.search(body_a).group(0)
+        self.assertIn("Arrival in town", body_a)
+
+        cookie_b, _identity_b, _key_b = self.new_session()
+        _s, _h, page_b = self.request("GET", "/", cookie=cookie_b)
+        self.assertIn("No arrivals in town yet.", page_b)
+        self.assertNotIn(request_id, page_b)
+        self.assertNotIn("She arrived at the Tavern", page_b)
+        self.assertNotIn("I went to the Tavern", page_b)
+
+    def test_reload_shows_exactly_one_reply_and_receipt(self):
+        cookie, _identity, key = self.new_session()
+        status, _h, _b = self.send_letter(cookie, key, place="tavern")
+        self.assertEqual(status, 200)
+        for _ in range(2):
+            _s, _h, page = self.request("GET", "/", cookie=cookie)
+            self.assertEqual(page.count("Dear player-"), 1)
+            self.assertEqual(
+                len(self.private_files(".reply.txt")), 1)
+            self.assertEqual(
+                len(self.private_files(".visit.json")), 1)
+
+
 class TestSendRetry(WebHome):
     def test_same_send_key_twice_queues_and_answers_once(self):
         cookie, _identity, key = self.new_session()
@@ -239,7 +300,9 @@ class TestSendRetry(WebHome):
         status, _h, body = self.send_letter(cookie, key, **data)
         self.assertEqual(status, 200)
         self.assertIn("Already sent", body)
-        self.assertEqual(len(self.inbox_files()), 1)
+        # the first send already ran the reading pass, so nothing
+        # is left queued and the retry queued nothing either
+        self.assertEqual(len(self.inbox_files()), 0)
         self.read_letters(cookie)
         self.assertEqual(len(self.private_files(".reply.txt")), 1)
         self.assertEqual(len(self.private_files(".visit.json")), 1)
