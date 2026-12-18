@@ -46,6 +46,7 @@ import hashlib
 import html
 import os
 import secrets
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -177,6 +178,12 @@ def make_server(host, port):
     validate_home()
     # Playtest opt-in, this process only (see module docstring).
     os.environ["AETHEL_PLAYER_LETTERS"] = "1"
+    # The documented run command invokes this file by path, which puts
+    # tools/ (not the repo root) on sys.path; add the repo root so
+    # aethel_pkg imports without the caller setting PYTHONPATH.
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
     from aethel_pkg import config
 
     config.ensure_dirs()
