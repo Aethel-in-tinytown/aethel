@@ -220,6 +220,59 @@ class TestProcess(LetterHome):
         body = self.reply_body(results[0])
         self.assertIn("cedar", body)
 
+    def test_compose_reply_uses_validated_topic(self):
+        # Avery correction 2 (comment 7848549990): the validated
+        # topic wins over _topic_words extraction, which drops
+        # "song" as a stopword and would answer on "mind and
+        # today" from the web layer's topic sentence instead.
+        body = compose_reply(
+            "Donald",
+            "A song is on my mind today. It reminded me of home.",
+            topic="a song",
+        )
+        self.assertIn("a song", body)
+        self.assertIn("You wrote to me about a song.", body)
+        self.assertNotIn("mind and today", body)
+
+    def test_validated_topic_end_to_end_reply_body(self):
+        # submit with a topic, process, and read the sealed private
+        # reply: its body answers on the stored topic.
+        submitted = submit_letter(
+            "Donald",
+            "A song is on my mind today. It reminded me of home.",
+            topic="a song",
+        )
+        self.assertTrue(submitted["delivered"])
+        with open(os.path.join(
+                config.player_inbox_dir(), submitted["file"])) as f:
+            stored = json.load(f)
+        self.assertEqual(stored["topic"], "a song")
+        results = process_player_letters(self.a)
+        self.assertEqual(results[0]["status"], "answered")
+        body = self.reply_body(results[0])
+        self.assertIn("a song", body)
+        self.assertNotIn("mind and today", body)
+
+    def test_place_and_topic_reply_has_visit_and_topic(self):
+        # a letter with both a place request and a validated topic:
+        # the reply carries the visit wording AND the topic line.
+        submit_letter(
+            "Donald",
+            "Please visit the tavern tonight. "
+            "A song is on my mind today.",
+            topic="a song",
+        )
+        results = process_player_letters(self.a)
+        self.assertEqual(results[0]["visit_status"], "visited")
+        body = self.reply_body(results[0])
+        self.assertIn("the Tavern", body)
+        self.assertIn("so I went", body)
+        self.assertIn("You wrote to me about a song.", body)
+        self.assertNotIn("mind and today", body)
+        # the topic line comes after the visit line
+        self.assertLess(body.index("so I went"),
+                        body.index("You wrote to me about a song."))
+
     def test_reply_passes_the_outbound_filter(self):
         submit_letter("Donald", "Please visit the tavern tonight.")
         results = process_player_letters(self.a)

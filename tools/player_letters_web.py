@@ -410,7 +410,7 @@ value="{html.escape(session.send_key)}">
 
         with self.server.lock:
             result = submit_letter(session.identity, text,
-                                   send_key=send_key)
+                                   send_key=send_key, topic=topic)
             if not result.get("duplicate"):
                 # A fresh draft gets a fresh key, so a deliberate
                 # new letter is a new send. This rotates after a

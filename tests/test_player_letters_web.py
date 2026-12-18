@@ -228,8 +228,20 @@ class TestFlows(WebHome):
         self.assertEqual(status, 200)
         self.read_letters(cookie)
         _s, _h, page = self.request("GET", "/", cookie=cookie)
-        self.assertIn(f"Dear {identity},", page)
-        self.assertIn("song", page)
+        # Avery correction 2 (comment 7848549990): assert inside
+        # the reply body itself (the <pre> reply content), not
+        # anywhere on the page — the topic dropdown alone would
+        # satisfy a page-wide "a song" check. The reply must answer
+        # on the validated topic, not on "mind and today" (the
+        # words _topic_words lifts from the topic sentence after
+        # dropping "song" as a stopword).
+        reply_bodies = re.findall(r"<pre>(.*?)</pre>", page, re.S)
+        self.assertEqual(len(reply_bodies), 1)
+        reply_body = reply_bodies[0]
+        self.assertIn(f"Dear {identity},", reply_body)
+        self.assertIn("a song", reply_body)
+        self.assertIn("You wrote to me about a song.", reply_body)
+        self.assertNotIn("mind and today", reply_body)
         self.assertEqual(len(self.private_files(".reply.txt")), 1)
         self.assertEqual(self.private_files(".visit.json"), [])
 

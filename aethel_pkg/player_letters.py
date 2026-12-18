@@ -670,7 +670,24 @@ def load_visit_receipts(as_identity=None):
 # inbox never sees it.
 # ---------------------------------------------------------------------
 
-def submit_letter(sender, text, when=None, send_key=None):
+def _clean_topic(topic):
+    """Clean a caller-supplied topic, or return None to ignore it.
+
+    A topic is a short label (str, stripped, capped at ~80 chars),
+    stored only when it passes the same letter check as a letter
+    itself. An invalid topic never blocks the letter it rode in on;
+    it is simply dropped, so the reply falls back to the words the
+    letter itself carries.
+    """
+    if topic is None:
+        return None
+    cleaned = str(topic).strip()[:80].strip()
+    if not cleaned or not check_letter(cleaned).allowed:
+        return None
+    return cleaned
+
+
+def submit_letter(sender, text, when=None, send_key=None, topic=None):
     """Take one player letter at the door. Returns a result dict.
 
     Blocked: {"delivered": False, "category": ..., "message": ...,
@@ -701,6 +718,14 @@ def submit_letter(sender, text, when=None, send_key=None):
     sender+text+stamp ID stays and only an exact retry (same
     computed ID) deduplicates; a different stamp or a different
     send_key is a deliberate new letter and mints a new request.
+
+    `topic` (Avery correction 2, comment 7848549990) is a validated
+    topic label for the letter, e.g. one a server allowlist already
+    chose: when it cleans and passes check_letter it is stored as
+    "topic" in the delivered inbox JSON, and the reply answers on
+    it verbatim instead of guessing topic words out of the letter
+    text (where a stopword like "song" is dropped). An invalid
+    topic is ignored; it never blocks the letter.
     """
     config.ensure_dirs()
     sender = _clean_sender(sender)
@@ -751,9 +776,13 @@ def submit_letter(sender, text, when=None, send_key=None):
         # visits, and two replies.
         return {"delivered": True, "file": fname,
                 "request_id": request_id, "duplicate": True}
+    cleaned_topic = _clean_topic(topic)
+    delivered = {"from": sender, "text": text.strip(),
+                 "at": stamp, "request_id": request_id}
+    if cleaned_topic is not None:
+        delivered["topic"] = cleaned_topic
     with open(path, "w") as f:
-        json.dump({"from": sender, "text": text.strip(),
-                   "at": stamp, "request_id": request_id}, f)
+        json.dump(delivered, f)
     _record_private_request(sender, request_id, when=stamp,
                              send_key=send_key)
     journal("player_letter_submitted", request_id=request_id)
@@ -786,7 +815,7 @@ def _topic_words(text):
 
 
 def compose_reply(sender, text, place_label=None, dest=None,
-                  visit_status=None, request_id=None):
+                  visit_status=None, request_id=None, topic=None):
     """Compose her letter back: fixed templates, her register, no draws.
 
     The reply names what was asked and what she did about it; a letter
@@ -805,6 +834,16 @@ def compose_reply(sender, text, place_label=None, dest=None,
     `request_id` (the letter's inbox filename) is named in the reply
     so the reply, the visit receipt, and the journal rows for the
     letter all carry the same key (Avery correction 2).
+
+    `topic` (Avery correction 2, comment 7848549990): a validated
+    topic stored with the letter takes precedence over topic words
+    extracted from the letter text. Extraction drops stopwords, so
+    a web letter about "a song" was answered as if it were about
+    "mind and today" (words lifted from the web layer's topic
+    sentence); with the validated topic present the reply answers
+    on that topic, verbatim, and the topic line still appears when
+    the letter also asked for a visit (after the visit line).
+    Without a topic the legacy behaviour is unchanged.
     """
     lines = [f"Dear {sender},", ""]
     lines.append("Your letter came under my door, and I read it twice through.")
@@ -827,8 +866,15 @@ def compose_reply(sender, text, place_label=None, dest=None,
                 "visit is queued for later — your letter is on my "
                 "table, and I won't claim a trip I have not made."
             )
+    validated_topic = _clean_topic(topic)
     topics = _topic_words(text)
-    if place_label:
+    if validated_topic:
+        lines.append(
+            f"You wrote to me about {validated_topic}. I have been "
+            "turning it over since your letter came, the way you "
+            "turn a stone in your pocket."
+        )
+    elif place_label:
         pass
     elif topics:
         joined = " and ".join(topics)
@@ -1011,11 +1057,13 @@ def process_player_letters(aethel):
         # The inbox filename is the request ID (Avery correction 2);
         # a stored request_id that disagrees with it does not win.
         request_id = fname
+        topic = None
         try:
             with open(path) as f:
                 letter = json.load(f)
             sender = _clean_sender(letter.get("from", "friend"))
             text = str(letter.get("text", ""))
+            topic = letter.get("topic")
         except Exception:
             sender, text = "friend", ""
         n = aethel.tick_count
@@ -1088,7 +1136,7 @@ def process_player_letters(aethel):
 
         body = compose_reply(sender, text, place_label, dest,
                              visit_status=visit_status,
-                             request_id=request_id)
+                             request_id=request_id, topic=topic)
         out_check = check_letter(body)
         if not out_check.allowed:
             # Her own words should never trip this; if a template ever
