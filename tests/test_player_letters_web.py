@@ -14,6 +14,7 @@ manual cookie handling. The live home is never touched: the only
 test that names it asserts the server REFUSES to start against it,
 before it creates anything.
 """
+import hashlib
 import http.client
 import json
 import os
@@ -50,16 +51,25 @@ class WebHome(unittest.TestCase):
         env["AETHEL_HOME"] = self.home
         env["AETHEL_PLAYER_LETTERS"] = "1"
         env["PYTHONPATH"] = REPO_ROOT + os.pathsep + env.get("PYTHONPATH", "")
+        # Server output goes to a FILE, never a PIPE: a tick drive
+        # prints her whole heartbeat (60+ ticks per send), and an
+        # unread PIPE fills its buffer and blocks the server
+        # mid-tick (found live: /read's second cycle deadlocked
+        # exactly this way while a file-redirected run took 5s).
+        self.log_path = os.path.join(self.tmp, "server.log")
+        self.log_fh = open(self.log_path, "w")
         self.proc = subprocess.Popen(
             [sys.executable, SERVER, "--host", "127.0.0.1",
              "--port", str(self.port)],
             cwd=REPO_ROOT, env=env,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            stdout=self.log_fh, stderr=subprocess.STDOUT, text=True,
         )
         deadline = time.time() + 30
         while time.time() < deadline:
             if self.proc.poll() is not None:
-                out = self.proc.stdout.read() if self.proc.stdout else ""
+                self.log_fh.flush()
+                with open(self.log_path) as f:
+                    out = f.read()
                 self.fail(f"server exited early:\n{out}")
             try:
                 status, _h, _b = self.request("GET", "/")
@@ -77,13 +87,18 @@ class WebHome(unittest.TestCase):
         except subprocess.TimeoutExpired:
             self.proc.kill()
             self.proc.wait(timeout=10)
+        self.log_fh.close()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     # -- tiny http client with manual cookies -----------------------
 
     def request(self, method, path, cookie=None, data=None):
+        # A send now drives up to 60 REAL heartbeat ticks (Avery
+        # comment 7849175606); a full cycle from a fresh home takes
+        # well over the old 15s client timeout. The timeout is
+        # raised, never the tick faked.
         conn = http.client.HTTPConnection("127.0.0.1", self.port,
-                                          timeout=15)
+                                          timeout=240)
         headers = {}
         body = None
         if cookie:
@@ -131,6 +146,37 @@ class WebHome(unittest.TestCase):
             found.extend(f for f in files if f.endswith(suffix))
         return sorted(found)
 
+    def replay_files(self):
+        found = []
+        root = os.path.join(self.home, "player_letter_web_replays")
+        for dirpath, _dirs, files in os.walk(root):
+            found.extend(f for f in files if f.endswith(".replay.json"))
+        return sorted(found)
+
+    def state_tick_count(self):
+        """Her persisted tick_count, read from the home's own DB."""
+        import sqlite3
+
+        db = os.path.join(self.home, "aethel.db")
+        con = sqlite3.connect(db)
+        try:
+            row = con.execute(
+                "SELECT value FROM kv WHERE stream='aethel' "
+                "AND key='state'").fetchone()
+        finally:
+            con.close()
+        self.assertIsNotNone(row)
+        return json.loads(row[0])["tick_count"]
+
+    def visit_receipt(self):
+        root = os.path.join(self.home, "letters", "player_private")
+        for dirpath, _dirs, files in os.walk(root):
+            for f in files:
+                if f.endswith(".visit.json"):
+                    with open(os.path.join(dirpath, f)) as fh:
+                        return json.load(fh)
+        return None
+
 
 class TestIdentity(WebHome):
     def test_identity_derived_from_session_and_forged_name_ignored(self):
@@ -148,7 +194,7 @@ class TestIdentity(WebHome):
         self.assertNotEqual(identity2, "Alice")
         # and a forged sender on SEND does not reach the letter:
         # the stored letter (now in the read area, because the
-        # send auto-ran her reading pass) names the session
+        # send's tick drive processed it) names the session
         # identity, not the forged name
         _c, _i, key = self.new_session()
         cookie3, identity3, key3 = _c, _i, key
@@ -190,11 +236,10 @@ class TestFlows(WebHome):
             note="The lamps were lit early tonight.")
         self.assertEqual(status, 200)
         self.assertIn("Delivered", body)
-        # Correction 1: the send itself ran her reading pass, so
-        # the letter is already read with no POST to /read.
-        self.assertEqual(self.inbox_files(), [])
-        status, _h, _b = self.read_letters(cookie)
-        self.assertEqual(status, 200)
+        # Correction 1 + comment 7849175606: the send itself drove
+        # her heartbeat ticks, so the letter is already read with
+        # no POST to /read. (A second /read cycle not duplicating
+        # anything is proven in TestReadSecondCycle.)
         self.assertEqual(self.inbox_files(), [])
         # the visible arrival: receipt + reply on the home page
         status, _h, page = self.request("GET", "/", cookie=cookie)
@@ -214,7 +259,6 @@ class TestFlows(WebHome):
         cookie, _identity, key = self.new_session()
         status, _h, _b = self.send_letter(cookie, key, place="bookshop")
         self.assertEqual(status, 200)
-        self.read_letters(cookie)
         _s, _h, page = self.request("GET", "/", cookie=cookie)
         self.assertIn("the Old Bookshop", page)
         self.assertIn("arrived: True", page)
@@ -226,7 +270,6 @@ class TestFlows(WebHome):
             cookie, key, place="none", topic="a song",
             note="It reminded me of home.")
         self.assertEqual(status, 200)
-        self.read_letters(cookie)
         _s, _h, page = self.request("GET", "/", cookie=cookie)
         # Avery correction 2 (comment 7848549990): assert inside
         # the reply body itself (the <pre> reply content), not
@@ -288,6 +331,10 @@ class TestArrivalPanel(WebHome):
         self.assertNotIn(request_id, page_b)
         self.assertNotIn("She arrived at the Tavern", page_b)
         self.assertNotIn("I went to the Tavern", page_b)
+        # (c) the second session sees no replay either: no trip
+        # lines from the first session's recorded trajectory
+        self.assertNotIn("started at", page_b)
+        self.assertNotIn("End: tick", page_b)
 
     def test_reload_shows_exactly_one_reply_and_receipt(self):
         cookie, _identity, key = self.new_session()
@@ -302,20 +349,143 @@ class TestArrivalPanel(WebHome):
                 len(self.private_files(".visit.json")), 1)
 
 
+class TestTickDrivenPickup(WebHome):
+    """Avery comment 7849175606: the send is picked up by her real
+    heartbeat ticks, and the arrival panel replays the recorded
+    trip for that request."""
+
+    def test_send_processed_via_ticks_and_replay_shown(self):
+        cookie, _identity, key = self.new_session()
+        # (a) NO POST to /read anywhere in this test: the send
+        # alone must process the letter, via ticks.
+        status, _h, body = self.send_letter(
+            cookie, key, place="tavern", topic="the garden")
+        self.assertEqual(status, 200)
+        self.assertEqual(self.inbox_files(), [])
+        self.assertEqual(len(self.private_files(".reply.txt")), 1)
+        self.assertEqual(len(self.private_files(".visit.json")), 1)
+        # tick evidence: her persisted tick_count advanced to a
+        # multiple of PLAYER_LETTER_EVERY_TICKS (60), the boundary
+        # at which _sense reads player letters
+        tick = self.state_tick_count()
+        self.assertGreaterEqual(tick, 60)
+        self.assertEqual(tick % 60, 0)
+        # one persisted replay, keyed by this request
+        self.assertEqual(len(self.replay_files()), 1)
+        request_id = REQUEST_RE.search(body).group(0)
+        # (b) the arrival panel shows the replay for THIS request:
+        # start, the arrival at the receipt's own tick and place,
+        # and the end state
+        receipt = self.visit_receipt()
+        self.assertIsNotNone(receipt)
+        self.assertEqual(receipt["request_id"], request_id)
+        self.assertTrue(receipt["arrived"])
+        _s, _h, page = self.request("GET", "/", cookie=cookie)
+        arrival = page.split("Arrival in town", 1)[1] \
+            .split("Your visit receipts", 1)[0]
+        self.assertIn("started at", arrival)
+        self.assertIn(request_id, arrival)
+        self.assertIn(
+            f"Tick {receipt['tick']}: She arrived at "
+            f"{receipt['place']}", arrival)
+        self.assertIn(
+            f"destination {receipt['destination']}", arrival)
+        self.assertIn("End: tick", arrival)
+        # a reload shows the same replay (it is persisted, not
+        # rebuilt from the request)
+        _s, _h, page2 = self.request("GET", "/", cookie=cookie)
+        self.assertEqual(page2, page)
+
+
+class TestReadSecondCycle(WebHome):
+    """/read uses the same tick driver: a second cycle advances to
+    the next read boundary and duplicates nothing."""
+
+    def test_second_tick_cycle_does_not_duplicate(self):
+        cookie, _identity, key = self.new_session()
+        status, _h, _b = self.send_letter(cookie, key, place="tavern")
+        self.assertEqual(status, 200)
+        tick_after_send = self.state_tick_count()
+        self.assertEqual(tick_after_send % 60, 0)
+        status, _h, _b = self.read_letters(cookie)
+        self.assertEqual(status, 200)
+        tick_after_read = self.state_tick_count()
+        self.assertEqual(tick_after_read % 60, 0)
+        self.assertGreater(tick_after_read, tick_after_send)
+        self.assertEqual(len(self.private_files(".reply.txt")), 1)
+        self.assertEqual(len(self.private_files(".visit.json")), 1)
+        self.assertEqual(len(self.replay_files()), 1)
+        self.assertEqual(self.inbox_files(), [])
+
+
+class TestDeferredReplay(WebHome):
+    """A deferred (arrived=False) receipt's replay must not claim
+    an arrival. The receipt + replay are planted directly in the
+    isolated home (no ticks needed) in the shapes the driver and
+    the module write, then read back through the page."""
+
+    def test_deferred_replay_shows_no_arrival(self):
+        cookie, identity, _key = self.new_session()
+        scope = hashlib.sha256(identity.encode("utf-8")) \
+            .hexdigest()[:32]
+        stem = "req_" + "0" * 32
+        request_id = stem + ".json"
+        receipt = {
+            "request_id": request_id, "destination": "hackernews",
+            "place": "the Tavern", "tick": 60, "status": "deferred",
+            "arrived": False, "already_there": False,
+            "message": "I haven't gone. No visit is queued for "
+                       "later, and I won't claim a trip I have "
+                       "not made.",
+        }
+        vdir = os.path.join(self.home, "letters", "player_private",
+                            scope, "visits")
+        os.makedirs(vdir, exist_ok=True)
+        with open(os.path.join(vdir, stem + ".visit.json"), "w") as f:
+            json.dump(receipt, f)
+        replay = {
+            "request_id": request_id,
+            "start": {"tick": 59, "location": "home", "label": "home"},
+            "steps": [{"tick": 60, "location": "home",
+                       "label": "home"}],
+            "end": {"tick": 60, "location": "home", "label": "home"},
+            "ticks_run": 1, "processed": True, "arrival": receipt,
+        }
+        rdir = os.path.join(self.home, "player_letter_web_replays",
+                            scope)
+        os.makedirs(rdir, exist_ok=True)
+        with open(os.path.join(rdir, stem + ".replay.json"), "w") as f:
+            json.dump(replay, f)
+        _s, _h, page = self.request("GET", "/", cookie=cookie)
+        arrival = page.split("Arrival in town", 1)[1] \
+            .split("Your visit receipts", 1)[0]
+        self.assertIn("started at", arrival)
+        self.assertIn(request_id, arrival)
+        self.assertIn("Tick 60: visit to the Tavern deferred",
+                      arrival)
+        self.assertIn("not arrived", arrival)
+        self.assertNotIn("She arrived at the Tavern", arrival)
+
+
 class TestSendRetry(WebHome):
     def test_same_send_key_twice_queues_and_answers_once(self):
         cookie, _identity, key = self.new_session()
         data = dict(place="tavern", topic="the garden", note="")
         status, _h, _b = self.send_letter(cookie, key, **data)
         self.assertEqual(status, 200)
+        tick_after_first = self.state_tick_count()
+        self.assertEqual(len(self.replay_files()), 1)
         # the retry: same session, SAME send key reposted
         status, _h, body = self.send_letter(cookie, key, **data)
         self.assertEqual(status, 200)
         self.assertIn("Already sent", body)
-        # the first send already ran the reading pass, so nothing
+        # (d) the retry drove NO further ticks and duplicated
+        # nothing: same persisted tick, still one replay on disk
+        self.assertEqual(self.state_tick_count(), tick_after_first)
+        self.assertEqual(len(self.replay_files()), 1)
+        # the first send already drove her ticks, so nothing
         # is left queued and the retry queued nothing either
         self.assertEqual(len(self.inbox_files()), 0)
-        self.read_letters(cookie)
         self.assertEqual(len(self.private_files(".reply.txt")), 1)
         self.assertEqual(len(self.private_files(".visit.json")), 1)
         _s, _h, page = self.request("GET", "/", cookie=cookie)
@@ -331,7 +501,6 @@ class TestBlockedNote(WebHome):
         self.assertEqual(status, 200)
         self.assertIn("turned that letter away", body)
         self.assertEqual(self.inbox_files(), [])
-        self.read_letters(cookie)
         self.assertEqual(self.private_files(".reply.txt"), [])
         self.assertEqual(self.private_files(".visit.json"), [])
 
@@ -340,7 +509,6 @@ class TestTwoSessions(WebHome):
     def test_second_session_sees_none_of_the_firsts_delivery(self):
         cookie_a, identity_a, key_a = self.new_session()
         self.send_letter(cookie_a, key_a, place="tavern")
-        self.read_letters(cookie_a)
         _s, _h, page_a = self.request("GET", "/", cookie=cookie_a)
         request_id = REQUEST_RE.search(page_a).group(0)
         self.assertIn("so I went", page_a)

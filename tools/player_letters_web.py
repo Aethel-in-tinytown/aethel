@@ -44,6 +44,7 @@ forms; no JavaScript is required.
 import argparse
 import hashlib
 import html
+import json
 import os
 import secrets
 import sys
@@ -132,6 +133,77 @@ def validate_home():
 def identity_for_token(token):
     """Player identity derived server-side from the session token."""
     return "player-" + hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
+
+
+# ---------------------------------------------------------------------
+# Request-linked visual replay (Avery ACCEPT WITH CHANGES on
+# correction 1, jericho-ops #40, comment 7849175606). While the tick
+# driver below runs her real heartbeat for a send, it records her
+# ACTUAL trajectory (starting tick/location, end-of-tick location
+# after each tick) plus the arrival event from the request's own
+# visit receipt. The replay is persisted in a web-owned directory
+# under the isolated home, scoped by the owning session identity
+# (the module's sender_scope hash, so the directory names nobody)
+# and keyed by request_id, so a page reload shows the same replay
+# and a second session never sees it. No new art, nothing drawn:
+# the replay is text built only from recorded ticks/locations and
+# the receipt.
+# ---------------------------------------------------------------------
+
+def _replay_dir(identity):
+    from aethel_pkg import config
+    from aethel_pkg.player_letters import sender_scope
+
+    return os.path.join(
+        config.base_dir(), "player_letter_web_replays",
+        sender_scope(identity),
+    )
+
+
+def _replay_path(identity, request_id):
+    stem = request_id[: -len(".json")] \
+        if request_id.endswith(".json") else request_id
+    return os.path.join(_replay_dir(identity), f"{stem}.replay.json")
+
+
+def _save_replay(identity, replay):
+    path = _replay_path(identity, replay["request_id"])
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(replay, f, indent=1, sort_keys=True)
+    return path
+
+
+def _load_replay(identity, request_id):
+    path = _replay_path(identity, request_id)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path) as f:
+            replay = json.load(f)
+    except Exception:
+        return None
+    if replay.get("request_id") != request_id:
+        return None
+    return replay
+
+
+def _load_replays(identity):
+    """All persisted replays for one session identity, by request ID."""
+    replays = {}
+    rdir = _replay_dir(identity)
+    if os.path.isdir(rdir):
+        for fname in sorted(os.listdir(rdir)):
+            if not fname.endswith(".replay.json"):
+                continue
+            try:
+                with open(os.path.join(rdir, fname)) as f:
+                    replay = json.load(f)
+            except Exception:
+                continue
+            if replay.get("request_id"):
+                replays[replay["request_id"]] = replay
+    return replays
 
 
 def _enroll_identity(identity):
@@ -287,6 +359,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             reply_block = "<p>No replies yet.</p>"
         if receipts:
+            replays = _load_replays(session.identity)
             arrival_items = []
             for r in receipts:
                 place = html.escape(str(r.get("place")))
@@ -295,19 +368,25 @@ class Handler(BaseHTTPRequestHandler):
                 request_id = html.escape(str(r.get("request_id")))
                 receipt_message = html.escape(str(r.get("message", "")))
                 if arrived:
+                    arrived_line = "arrived: True"
+                else:
+                    arrived_line = "arrived: False (not arrived)"
+                replay = replays.get(str(r.get("request_id")))
+                if replay:
+                    steps = self._replay_steps(replay, r)
+                elif arrived:
+                    # No recorded replay for this receipt: only the
+                    # receipt-sourced lines, no invented trip.
                     steps = (
                         f"<li>Letter received (request {request_id})</li>"
-                        f"<li>She set out for {place}.</li>"
                         f"<li>She arrived at {place}.</li>"
                     )
-                    arrived_line = "arrived: True"
                 else:
                     steps = (
                         f"<li>Letter received (request {request_id})</li>"
                         f"<li>She has not arrived at {place}: "
                         "not arrived.</li>"
                     )
-                    arrived_line = "arrived: False (not arrived)"
                 arrival_items.append(
                     '<div class="arrival">'
                     f"<p><strong>{place}</strong> ({status}, "
@@ -354,6 +433,64 @@ value="{html.escape(session.send_key)}">
 <h2>Her replies to you</h2>
 {reply_block}
 </body></html>"""
+
+    @staticmethod
+    def _replay_steps(replay, receipt):
+        """Render one persisted replay as a tick-by-tick trip.
+
+        Honest by construction: every movement line is a recorded
+        end-of-tick location from the tick drive that processed the
+        letter, and the arrival line is sourced from the request's
+        own visit receipt (its tick, place, destination and arrived
+        flag), inserted at the receipt's tick. A deferred receipt
+        (arrived False) gets a deferred line, never an arrival.
+        """
+        esc = html.escape
+        request_id = esc(str(replay.get("request_id")))
+        start = replay.get("start") or {}
+        items = [
+            f"<li>Tick {esc(str(start.get('tick')))}: started at "
+            f"{esc(str(start.get('label')))} "
+            f"({esc(str(start.get('location')))}) "
+            f"(request {request_id})</li>"
+        ]
+        receipt_tick = receipt.get("tick")
+        arrival_written = False
+
+        def arrival_item():
+            place = esc(str(receipt.get("place")))
+            dest = esc(str(receipt.get("destination")))
+            if receipt.get("arrived"):
+                return (
+                    f"<li>Tick {esc(str(receipt_tick))}: She arrived "
+                    f"at {place} (destination {dest}, arrived: True, "
+                    f"request {request_id})</li>"
+                )
+            return (
+                f"<li>Tick {esc(str(receipt_tick))}: visit to "
+                f"{place} deferred (destination {dest}, arrived: "
+                f"False, not arrived, request {request_id})</li>"
+            )
+
+        for step in replay.get("steps") or []:
+            items.append(
+                f"<li>Tick {esc(str(step.get('tick')))}: at "
+                f"{esc(str(step.get('label')))} "
+                f"({esc(str(step.get('location')))})</li>"
+            )
+            if receipt_tick is not None and step.get("tick") == receipt_tick:
+                items.append(arrival_item())
+                arrival_written = True
+        if receipt_tick is not None and not arrival_written:
+            items.append(arrival_item())
+        end = replay.get("end") or {}
+        items.append(
+            f"<li>End: tick {esc(str(end.get('tick')))}: at "
+            f"{esc(str(end.get('label')))} "
+            f"({esc(str(end.get('location')))}) "
+            f"(request {request_id})</li>"
+        )
+        return "".join(items)
 
     # -- routes -----------------------------------------------------
 
@@ -426,14 +563,19 @@ value="{html.escape(session.send_key)}">
                     "and no second letter was queued."
                 )
             else:
-                # Avery correction 1 (jericho-ops #40, comment
-                # 7848549990): sending drives her reading pass from
-                # the isolated heartbeat automatically, so the
-                # player sees the trip without running the
-                # processor. The pass is idempotent: the inbox is
-                # drained by the first pass and a replayed pass
-                # cannot seal a second reply or receipt.
-                self._run_reading_pass()
+                # Avery ACCEPT WITH CHANGES on correction 1
+                # (jericho-ops #40, comment 7849175606): sending
+                # must NOT call the letter processor directly. The
+                # isolated town's real heartbeat picks the letter
+                # up: _drive_ticks runs aethel.tick() until this
+                # request's receipt/reply exists or one full
+                # player-letter cycle has run. Duplicate sends
+                # never reach this branch, so a retry drives no
+                # ticks and duplicates nothing.
+                self._drive_ticks(
+                    identity=session.identity,
+                    request_id=result["request_id"],
+                )
                 message = (
                     "Delivered and read. She has read your letter; "
                     "her arrival in town and her reply are below. "
@@ -444,23 +586,88 @@ value="{html.escape(session.send_key)}">
         self._send_html(session, self._home_page(session, message),
                         fresh_cookie=fresh)
 
-    def _run_reading_pass(self):
-        """Run her reading pass in the isolated home.
+    def _request_processed(self, identity, request_id):
+        """True when this request's receipt and/or reply exists.
 
-        This is the exact Aethel-building code path formerly only
-        in _handle_read: build her exactly as the CLI's `run`
-        command does (player_letters.py cmd_run), in this isolated
-        home only, and process waiting player letters.
+        Checked through the module's scoped loaders for THIS session
+        identity only, so one session's delivery can never satisfy
+        another session's drive.
+        """
+        from aethel_pkg.player_letters import (
+            DeliveryAccessDenied,
+            list_private_replies,
+            load_visit_receipts,
+        )
+
+        try:
+            receipts = load_visit_receipts(as_identity=identity)
+        except DeliveryAccessDenied:
+            receipts = []
+        if any(r.get("request_id") == request_id for r in receipts):
+            return True
+        try:
+            replies = list_private_replies(identity)
+        except DeliveryAccessDenied:
+            replies = []
+        return any(r.get("request_id") == request_id for r in replies)
+
+    def _receipt_for(self, identity, request_id):
+        from aethel_pkg.player_letters import (
+            DeliveryAccessDenied,
+            load_visit_receipts,
+        )
+
+        try:
+            receipts = load_visit_receipts(as_identity=identity)
+        except DeliveryAccessDenied:
+            return None
+        for r in receipts:
+            if r.get("request_id") == request_id:
+                return r
+        return None
+
+    def _drive_ticks(self, identity=None, request_id=None):
+        """Drive her real heartbeat in the isolated home.
+
+        Avery comment 7849175606: the web tool never calls the
+        letter processor directly. Her _sense reads player
+        letters only when tick_count % PLAYER_LETTER_EVERY_TICKS
+        == 0, so this builds her exactly as the old reading pass
+        did (Town(seed), Aethel(world=town, parents, seed,
+        language_backend="heuristic"), config.ensure_dirs(), under
+        the server lock) and calls aethel.tick() repeatedly, at
+        most one full cycle (PLAYER_LETTER_EVERY_TICKS ticks).
+
+        With a request_id (a send), it stops as soon as that
+        request is processed (its visit receipt and/or sealed reply
+        exists for the session identity). Without one (/read), it
+        advances to the next read boundary: the first tick in the
+        run whose tick_count is a multiple of the cycle. tick()
+        itself saves state each tick; the extra save mirrors the
+        old pass. Real ticks only, from whatever state the isolated
+        home is in: nothing here sets tick_count artificially.
+
+        For a send, her actual trajectory is recorded and persisted
+        as a replay keyed by request_id (see _save_replay): start
+        tick/location, end-of-tick location after each tick, and
+        the arrival event from the request's own receipt.
         """
         from town_pkg.town import Town
 
         from aethel_pkg import config
         from aethel_pkg.journal import get_store
         from aethel_pkg.organism import Aethel
-        from aethel_pkg.player_letters import process_player_letters
 
         config.ensure_dirs()
         seed = int(os.environ.get("AETHEL_SEED", "0xA37E1"), 0)
+        every = Aethel.PLAYER_LETTER_EVERY_TICKS
+
+        def place_label(town, location):
+            try:
+                return town.describe(location)
+            except Exception:
+                return location
+
         with self.server.lock:
             store = get_store()
             town = Town(seed=seed, store=store)
@@ -470,17 +677,58 @@ value="{html.escape(session.send_key)}">
                 seed=seed,
                 language_backend="heuristic",
             )
-            results = process_player_letters(aethel)
+            start = {
+                "tick": aethel.tick_count,
+                "location": aethel.location,
+                "label": place_label(town, aethel.location),
+            }
+            steps = []
+            processed = False
+            for _ in range(every):
+                aethel.tick()
+                steps.append({
+                    "tick": aethel.tick_count,
+                    "location": aethel.location,
+                    "label": place_label(town, aethel.location),
+                })
+                if request_id is not None:
+                    if self._request_processed(identity, request_id):
+                        processed = True
+                        break
+                elif aethel.tick_count % every == 0:
+                    break
             aethel.save()
-        return results
+            end = steps[-1] if steps else dict(start)
+            replay = None
+            if request_id is not None:
+                replay = {
+                    "request_id": request_id,
+                    "start": start,
+                    "steps": steps,
+                    "end": end,
+                    "ticks_run": len(steps),
+                    "processed": processed,
+                    "arrival": self._receipt_for(identity, request_id),
+                }
+                _save_replay(identity, replay)
+        return {"ticks_run": len(steps), "processed": processed,
+                "replay": replay}
 
     def _handle_read(self, session, fresh):
         # Internal manual re-check route only; the page no longer
-        # asks the player to run the processor (correction 1).
-        results = self._run_reading_pass()
-        if results:
+        # asks the player to run the processor (correction 1). It
+        # uses the same tick driver as /send (comment 7849175606):
+        # advance her heartbeat to the next read boundary, never a
+        # direct processor call. A second cycle over an already
+        # answered letter seals no second reply or receipt.
+        from aethel_pkg import config
+
+        inbox = config.player_inbox_dir()
+        waiting = len(os.listdir(inbox)) if os.path.isdir(inbox) else 0
+        self._drive_ticks()
+        if waiting:
             message = (
-                f"She read {len(results)} letter(s). Your receipts "
+                f"She read {waiting} letter(s). Your receipts "
                 "and replies are below."
             )
         else:
