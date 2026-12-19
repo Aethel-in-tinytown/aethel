@@ -709,6 +709,136 @@ class TestWebPathUnits(unittest.TestCase):
         self.assertNotIn("arrived at", msg)
         self.assertNotIn("her arrival in town", msg)
 
+    def test_status_visited_no_reply_promises_no_reply(self):
+        # Avery comment 7871832368: a planted visited receipt
+        # with NO reply for this request must not promise one.
+        identity = "player-statusvisitednoreply"
+        rid = "req_" + "5" * 32 + ".json"
+        self._plant(identity, rid, receipt={
+            "request_id": rid, "destination": "hackernews",
+            "place": "the Tavern", "status": "visited",
+            "arrived": True}, reply=False)
+        msg = self._status(identity, rid)
+        self.assertIn("arrived at the Tavern", msg)
+        self.assertIn("her arrival in town is below", msg)
+        self.assertNotIn("reply is below", msg)
+        self.assertNotIn("reply are below", msg)
+
+    def test_status_deferred_no_reply_promises_no_reply(self):
+        # Avery comment 7871832368: same for a deferred receipt
+        # with no reply.
+        identity = "player-statusdeferrednoreply"
+        rid = "req_" + "6" * 32 + ".json"
+        self._plant(identity, rid, receipt={
+            "request_id": rid, "destination": "hackernews",
+            "place": "the Tavern", "status": "deferred",
+            "arrived": False}, reply=False)
+        msg = self._status(identity, rid)
+        self.assertIn("was deferred", msg)
+        self.assertNotIn("reply is below", msg)
+        self.assertNotIn("reply are below", msg)
+        self.assertNotIn("arrived at", msg)
+
+    def test_status_already_there_no_arrival_claim(self):
+        # Avery comment 7871832368: an already_there receipt
+        # says she was already there; it must not claim she
+        # arrived (a fresh trip) or promise a reply she has
+        # not written for this request.
+        identity = "player-statusalreadythere"
+        rid = "req_" + "7" * 32 + ".json"
+        self._plant(identity, rid, receipt={
+            "request_id": rid, "destination": "hackernews",
+            "place": "the Tavern", "status": "already_there",
+            "arrived": True, "already_there": True}, reply=False)
+        msg = self._status(identity, rid)
+        self.assertIn("She was already at the Tavern", msg)
+        self.assertNotIn("arrived at", msg)
+        self.assertNotIn("reply is below", msg)
+        self.assertNotIn("reply are below", msg)
+
+    def test_already_there_replay_shows_no_fresh_trip(self):
+        # The arrival panel's replay for an already_there
+        # receipt: no animation, no arrival line, the sprite
+        # standing at the place she was already at.
+        rid = "req_" + "8" * 32 + ".json"
+        receipt = {
+            "request_id": rid, "destination": "hackernews",
+            "place": "the Tavern", "tick": 60,
+            "status": "already_there", "arrived": True,
+            "already_there": True,
+        }
+        replay = {
+            "request_id": rid,
+            "start": {"tick": 59, "location": "hackernews",
+                      "label": "the Tavern"},
+            "steps": [{"tick": 60, "location": "hackernews",
+                       "label": "the Tavern"}],
+            "end": {"tick": 60, "location": "hackernews",
+                    "label": "the Tavern"},
+        }
+        visual, css = self.mod.Handler._visual_replay(
+            replay, receipt)
+        self.assertEqual(css, "")
+        self.assertNotIn("@keyframes", visual)
+        self.assertNotIn("Replay</button>", visual)
+        self.assertIn("she was already there", visual)
+        self.assertNotIn("She arrived", visual)
+        steps = self.mod.Handler._replay_steps(replay, receipt)
+        self.assertIn("She was already at the Tavern", steps)
+        self.assertNotIn("She arrived", steps)
+
+    def test_replay_control_reduced_motion_and_final_location(self):
+        # Avery comment 7871832368 (fix 1): an arrived replay
+        # carries an on-demand Replay control, its sprite rests
+        # at the FINAL location, and the page CSS disables the
+        # animation under prefers-reduced-motion (so reduced
+        # motion shows that final location, unanimated).
+        rid = "req_" + "9" * 32 + ".json"
+        receipt = {
+            "request_id": rid, "destination": "hackernews",
+            "place": "the Tavern", "tick": 60,
+            "status": "visited", "arrived": True,
+            "already_there": False,
+        }
+        replay = {
+            "request_id": rid,
+            "start": {"tick": 59, "location": "home",
+                      "label": "home"},
+            "steps": [{"tick": 60, "location": "hackernews",
+                       "label": "the Tavern"}],
+            "end": {"tick": 60, "location": "hackernews",
+                    "label": "the Tavern"},
+        }
+        visual, css = self.mod.Handler._visual_replay(
+            replay, receipt)
+        self.assertIn("@keyframes", css)
+        self.assertIn('class="replay-button"', visual)
+        self.assertIn("Replay</button>", visual)
+        # resting position is the destination (hackernews x),
+        # not the recorded start (home x)
+        self.assertIn("left:37.50%", visual)
+        self.assertIn("prefers-reduced-motion",
+                      self.mod.REPLAY_CSS)
+        self.assertIn("animation:none", self.mod.REPLAY_CSS)
+
+    def test_home_page_viewport_and_openable_sealed_reply(self):
+        # Avery comment 7871832368 (fix 1): the page declares
+        # the mobile viewport, and a sealed reply renders inside
+        # a native <details> the player opens, not printed open.
+        session = self.mod.Session("viewport-token")
+        rid = "req_" + "a" * 32 + ".json"
+        self._plant(session.identity, rid, reply=True)
+        handler = self.mod.Handler.__new__(self.mod.Handler)
+        page = handler._home_page(session)
+        self.assertIn(
+            '<meta name="viewport" content="width=device-width, '
+            'initial-scale=1">', page)
+        self.assertIn('<details class="sealed-reply">', page)
+        self.assertIn("<summary>Open her sealed reply", page)
+        details = page.split('<details class="sealed-reply">', 1)[1]
+        self.assertIn("Dear player,", details)
+        self.assertNotIn("<details open", page)
+
     def test_status_reply_only_claims_no_visit(self):
         identity = "player-statusreply"
         rid = "req_" + "3" * 32 + ".json"

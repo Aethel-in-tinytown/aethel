@@ -157,6 +157,10 @@ background:#8a7a63;margin:0 auto 2px}
 .replay-sprite{position:absolute;bottom:16px;transform:translateX(-50%);
 text-align:center;line-height:1}
 .replay-name{display:block;font-size:11px}
+.replay-button{margin:2px 0 6px}
+@media (prefers-reduced-motion: reduce){
+.replay-sprite{animation:none!important}
+}
 """
 
 
@@ -436,10 +440,17 @@ class Handler(BaseHTTPRequestHandler):
         else:
             receipt_block = "<p>No visit receipts yet.</p>"
         if replies:
+            # The sealed reply is openable on demand (Avery
+            # comment 7871832368): a native <details> keeps it
+            # closed until the player chooses to open it, instead
+            # of printing it open on the page.
             reply_html = "".join(
                 "<li>"
-                f"<small>request {html.escape(str(r['request_id']))}"
-                f"</small><pre>{html.escape(r['body'])}</pre></li>"
+                '<details class="sealed-reply">'
+                f"<summary>Open her sealed reply "
+                f"(request {html.escape(str(r['request_id']))})"
+                f"</summary><pre>{html.escape(r['body'])}</pre>"
+                "</details></li>"
                 for r in replies
             )
             reply_block = f"<ul>{reply_html}</ul>"
@@ -455,13 +466,25 @@ class Handler(BaseHTTPRequestHandler):
                 arrived = bool(r.get("arrived"))
                 request_id = html.escape(str(r.get("request_id")))
                 receipt_message = html.escape(str(r.get("message", "")))
-                if arrived:
+                already_there = bool(r.get("already_there")) or \
+                    r.get("status") == "already_there"
+                if already_there:
+                    arrived_line = ("already there: True "
+                                    "(she was already there)")
+                elif arrived:
                     arrived_line = "arrived: True"
                 else:
                     arrived_line = "arrived: False (not arrived)"
                 replay = replays.get(str(r.get("request_id")))
                 if replay:
                     steps = self._replay_steps(replay, r)
+                elif already_there:
+                    # No recorded replay and no trip to invent:
+                    # she was already at the place.
+                    steps = (
+                        f"<li>Letter received (request {request_id})</li>"
+                        f"<li>She was already at {place}.</li>"
+                    )
                 elif arrived:
                     # No recorded replay for this receipt: only the
                     # receipt-sourced lines, no invented trip.
@@ -497,6 +520,7 @@ class Handler(BaseHTTPRequestHandler):
         )
         return f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Aethel player letters (playtest)</title>
 <style>{REPLAY_CSS}{"".join(replay_css_parts)}</style></head>
 <body>
@@ -547,6 +571,11 @@ value="{html.escape(session.send_key)}">
         dest = str(receipt.get("destination") or "")
         place = esc(str(receipt.get("place")))
         arrived = bool(receipt.get("arrived"))
+        # An already_there receipt is not a fresh trip (Avery
+        # comment 7871832368): she was already at the place, so
+        # there is no trip to animate and no arrival to claim.
+        already_there = bool(receipt.get("already_there")) or \
+            receipt.get("status") == "already_there"
         path = []  # [(location, label)] in recorded order
         if replay:
             start = replay.get("start") or {}
@@ -584,8 +613,18 @@ value="{html.escape(session.send_key)}">
         anim_name = "replay-" + re.sub(
             r"[^A-Za-z0-9]", "",
             str(receipt.get("request_id") or "x"))[:16]
+        sprite_id = "sprite-" + anim_name
         css = ""
-        if arrived and len(path) > 1:
+        replay_button = ""
+        if already_there:
+            # Final location only, no animation and no fresh
+            # trip: the sprite stands at the place she was
+            # already at.
+            sprite_style = f"left:{x_of(path[-1][0]):.2f}%"
+            note = (
+                f"Aethel at {place}: she was already there when "
+                "your letter came, so no trip is shown.")
+        elif arrived and len(path) > 1:
             frames = []
             last = len(path) - 1
             for i, (loc, _label) in enumerate(path):
@@ -594,13 +633,30 @@ value="{html.escape(session.send_key)}">
                     f"{pct:.1f}%{{left:{x_of(loc):.2f}%}}")
             css = (f"@keyframes {anim_name}"
                    "{" + "".join(frames) + "}")
+            # The sprite's resting left is the FINAL location:
+            # the keyframes override it while the animation runs
+            # (and forwards holds the final frame), and with
+            # animation disabled under prefers-reduced-motion
+            # (REPLAY_CSS) she is simply shown at the final
+            # location with no animation.
             sprite_style = (
-                f"left:{x_of(path[0][0]):.2f}%;"
+                f"left:{x_of(path[-1][0]):.2f}%;"
                 f"animation:{anim_name} 6s ease-in-out 1 forwards")
             note = (
                 f"Aethel at {place}: the replay above follows her "
                 "recorded trip and ends with her at the requested "
                 "spot.")
+            # The outcome stays available on demand (Avery
+            # comment 7871832368): after the one-shot animation
+            # finishes, this control restarts it in place, with
+            # no page reload.
+            replay_button = (
+                '<button type="button" class="replay-button" '
+                f'onclick="var s=document.getElementById('
+                f"'{sprite_id}');var a=s.style.animation;"
+                "s.style.animation='none';void s.offsetWidth;"
+                's.style.animation=a;">Replay</button>'
+            )
         elif arrived:
             sprite_style = f"left:{x_of(path[-1][0]):.2f}%"
             note = f"Aethel at {place}: she is at the requested spot."
@@ -612,10 +668,12 @@ value="{html.escape(session.send_key)}">
         visual = (
             '<div class="replay-track">'
             f"{stops_html}"
-            f'<span class="replay-sprite" style="{sprite_style}">'
+            f'<span class="replay-sprite" id="{sprite_id}" '
+            f'style="{sprite_style}">'
             f"{AETHEL_SPRITE_SVG}"
             '<span class="replay-name">Aethel</span></span>'
             "</div>"
+            f"{replay_button}"
             f'<p class="replay-note">{esc(note)}</p>'
         )
         return visual, css
@@ -646,6 +704,13 @@ value="{html.escape(session.send_key)}">
         def arrival_item():
             place = esc(str(receipt.get("place")))
             dest = esc(str(receipt.get("destination")))
+            if receipt.get("already_there") or \
+                    receipt.get("status") == "already_there":
+                return (
+                    f"<li>Tick {esc(str(receipt_tick))}: She was "
+                    f"already at {place} (destination {dest}, "
+                    f"already there, request {request_id})</li>"
+                )
             if receipt.get("arrived"):
                 return (
                     f"<li>Tick {esc(str(receipt_tick))}: She arrived "
@@ -794,18 +859,40 @@ value="{html.escape(session.send_key)}">
             replies = []
         has_reply = any(
             r.get("request_id") == request_id for r in replies)
-        if receipt is not None and receipt.get("arrived"):
+        # A reply is mentioned only when THIS request actually
+        # has one (Avery comment 7871832368): a planted visited
+        # or deferred receipt with no reply must not promise one.
+        if receipt is not None and (
+                receipt.get("already_there")
+                or receipt.get("status") == "already_there"):
             status = (
-                f"She has read your letter and arrived at "
-                f"{receipt.get('place')}: her arrival in town and "
-                "her reply are below."
+                f"She has read your letter. She was already at "
+                f"{receipt.get('place')} when it came, so she "
+                "stayed there."
             )
+            if has_reply:
+                status += " Her reply is below."
+        elif receipt is not None and receipt.get("arrived"):
+            if has_reply:
+                status = (
+                    f"She has read your letter and arrived at "
+                    f"{receipt.get('place')}: her arrival in town "
+                    "and her reply are below."
+                )
+            else:
+                status = (
+                    f"She has read your letter and arrived at "
+                    f"{receipt.get('place')}: her arrival in town "
+                    "is below."
+                )
         elif receipt is not None:
             status = (
                 f"She has read your letter, but her visit to "
                 f"{receipt.get('place')} was deferred: she has not "
-                "gone, and no visit is queued. Her reply is below."
+                "gone, and no visit is queued."
             )
+            if has_reply:
+                status += " Her reply is below."
         elif has_reply:
             status = (
                 "She has read your letter and replied: her reply "
