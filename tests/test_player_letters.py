@@ -17,6 +17,7 @@ os.environ.setdefault("AETHEL_HOME", "/tmp/aethel-player-letters-test")
 from aethel_pkg import config
 from aethel_pkg.journal import get_store
 from aethel_pkg.player_letters import (
+    TOPIC_ANSWERS,
     DeliveryAccessDenied,
     check_letter,
     compose_reply,
@@ -374,6 +375,51 @@ class TestProcess(LetterHome):
         self.assertEqual(self.events("player_letter_visit"), [])
         self.assertEqual(self.events("player_letter_reply"), [])
         self.assertEqual(len(os.listdir(config.player_blocked_dir())), 1)
+
+
+class TestTopicAnswers(LetterHome):
+    """Avery comment 7861837819: each approved topic gets one
+    short, distinct in-world ANSWER (not just the acknowledgment),
+    asserted inside the sealed reply body itself."""
+
+    APPROVED = ("the garden", "a song", "the weather", "a story")
+
+    def test_each_approved_topic_has_a_distinct_answer_line(self):
+        self.assertEqual(set(TOPIC_ANSWERS), set(self.APPROVED))
+        lines = [TOPIC_ANSWERS[t] for t in self.APPROVED]
+        self.assertEqual(len(set(lines)), len(self.APPROVED))
+        for line in lines:
+            self.assertTrue(check_letter(line).allowed, line)
+
+    def test_sealed_reply_contains_the_topic_answer(self):
+        for topic in self.APPROVED:
+            submitted = submit_letter(
+                "Donald", f"{topic.capitalize()} is on my mind "
+                "today.", topic=topic)
+            self.assertTrue(submitted["delivered"])
+            results = process_player_letters(self.a)
+            self.assertEqual(results[0]["status"], "answered")
+            body = self.reply_body(results[0])
+            # the acknowledgment AND the topic's own answer line,
+            # inside the sealed reply body
+            self.assertIn(f"You wrote to me about {topic}.", body)
+            self.assertIn(TOPIC_ANSWERS[topic], body)
+            # a different topic's answer must not leak in
+            for other in self.APPROVED:
+                if other != topic:
+                    self.assertNotIn(TOPIC_ANSWERS[other], body)
+
+    def test_topic_answer_follows_the_visit_line(self):
+        submit_letter(
+            "Donald",
+            "Please visit the tavern tonight. "
+            "A song is on my mind today.",
+            topic="a song",
+        )
+        results = process_player_letters(self.a)
+        body = self.reply_body(results[0])
+        self.assertLess(body.index("so I went"),
+                        body.index(TOPIC_ANSWERS["a song"]))
 
 
 class TestVisitReceipts(LetterHome):

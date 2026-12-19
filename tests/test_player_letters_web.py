@@ -16,6 +16,7 @@ before it creates anything.
 """
 import hashlib
 import http.client
+import importlib.util
 import json
 import os
 import re
@@ -235,7 +236,12 @@ class TestFlows(WebHome):
             cookie, key, place="tavern", topic="the garden",
             note="The lamps were lit early tonight.")
         self.assertEqual(status, 200)
-        self.assertIn("Delivered", body)
+        # Truthful status (comment 7861837819): this send DID
+        # arrive, and the stored receipt proves it, so the status
+        # may claim the arrival, naming the place.
+        self.assertIn("arrived at the Tavern", body)
+        self.assertIn("her arrival in town and her reply are "
+                      "below", body)
         # Correction 1 + comment 7849175606: the send itself drove
         # her heartbeat ticks, so the letter is already read with
         # no POST to /read. (A second /read cycle not duplicating
@@ -266,10 +272,18 @@ class TestFlows(WebHome):
 
     def test_safe_topic_reply_visible(self):
         cookie, identity, key = self.new_session()
-        status, _h, _b = self.send_letter(
+        status, _h, send_body = self.send_letter(
             cookie, key, place="none", topic="a song",
             note="It reminded me of home.")
         self.assertEqual(status, 200)
+        # Avery comment 7861837819 (truthful status): a topic-only
+        # letter has NO visit receipt, so the status must not claim
+        # an arrival; it names the reply only.
+        self.assertIn("No visit was asked for", send_body)
+        self.assertIn("her reply is below", send_body)
+        self.assertNotIn("her arrival in town and her reply are "
+                         "below", send_body)
+        self.assertNotIn("arrived at", send_body)
         _s, _h, page = self.request("GET", "/", cookie=cookie)
         # Avery correction 2 (comment 7848549990): assert inside
         # the reply body itself (the <pre> reply content), not
@@ -284,6 +298,12 @@ class TestFlows(WebHome):
         self.assertIn(f"Dear {identity},", reply_body)
         self.assertIn("a song", reply_body)
         self.assertIn("You wrote to me about a song.", reply_body)
+        # Avery comment 7861837819: the topic's own in-world ANSWER
+        # line, asserted inside the sealed reply body, not just
+        # the acknowledgment above.
+        self.assertIn(
+            "There is a song the tavern band plays on quiet "
+            "nights", reply_body)
         self.assertNotIn("mind and today", reply_body)
         self.assertEqual(len(self.private_files(".reply.txt")), 1)
         self.assertEqual(self.private_files(".visit.json"), [])
@@ -465,6 +485,58 @@ class TestDeferredReplay(WebHome):
                       arrival)
         self.assertIn("not arrived", arrival)
         self.assertNotIn("She arrived at the Tavern", arrival)
+        # Visual replay (comment 7861837819): a deferred request
+        # gets NO arrival animation; the sprite stays at the
+        # recorded start and the note says so.
+        self.assertIn("replay-track", arrival)
+        self.assertIn("no arrival is shown", arrival)
+        self.assertNotIn("@keyframes replay-", page)
+
+
+class TestVisualReplay(WebHome):
+    """Avery comment 7861837819 (visual replay): the player must
+    SEE Aethel at the requested spot, not only read the log. The
+    replay places her existing sprite (the town view's own
+    pixel.ts / CHARACTERS.Aethel sprite) on a track at the
+    recorded before/arrival positions."""
+
+    def test_arrived_replay_shows_sprite_moving_to_the_spot(self):
+        cookie, _identity, key = self.new_session()
+        status, _h, _b = self.send_letter(
+            cookie, key, place="tavern", topic="the garden")
+        self.assertEqual(status, 200)
+        _s, _h, page = self.request("GET", "/", cookie=cookie)
+        arrival = page.split("Arrival in town", 1)[1] \
+            .split("Your visit receipts", 1)[0]
+        # the visual track, her sprite, and her name are shown
+        self.assertIn("replay-track", arrival)
+        self.assertIn("<svg", arrival)
+        self.assertIn('aria-label="Aethel"', arrival)
+        self.assertIn("replay-name", arrival)
+        # the requested spot is a marked stop on the track, and
+        # the sprite animation ends there (the keyframes are in
+        # the page head, generated from the recorded trip)
+        self.assertIn("the Tavern", arrival)
+        self.assertIn("@keyframes replay-", page)
+        self.assertIn("ends with her at the requested spot",
+                      arrival)
+        receipt = self.visit_receipt()
+        dest_x = {"hackernews": 37.50}[receipt["destination"]]
+        self.assertIn(f"100.0%{{left:{dest_x:.2f}%}}", page)
+        # the arrival log stays as the receipt under the visual
+        self.assertIn("She arrived at the Tavern", arrival)
+
+    def test_topic_only_send_has_no_visual_replay(self):
+        cookie, _identity, key = self.new_session()
+        status, _h, _b = self.send_letter(
+            cookie, key, place="none", topic="a song")
+        self.assertEqual(status, 200)
+        _s, _h, page = self.request("GET", "/", cookie=cookie)
+        # no visit was asked and none happened: no track, no sprite
+        # (the element markup, not the CSS class definition)
+        self.assertIn("No arrivals in town yet.", page)
+        self.assertNotIn('class="replay-track"', page)
+        self.assertNotIn("<svg", page)
 
 
 class TestSendRetry(WebHome):
@@ -522,6 +594,138 @@ class TestTwoSessions(WebHome):
         self.assertIn("No visit receipts yet.", page_b)
         self.assertNotIn(request_id, page_b)
         self.assertNotIn("so I went", page_b)
+
+
+def load_web_tool():
+    spec = importlib.util.spec_from_file_location(
+        "player_letters_web_tool", SERVER)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestWebPathUnits(unittest.TestCase):
+    """In-process unit tests for the web path's own configuration
+    and status wording (Avery comment 7861837819). AETHEL_HOME is
+    a fresh temp dir for the duration and restored afterwards;
+    the live home is never named here."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="aethel-web-unit-")
+        self.home = os.path.join(self.tmp, "home")
+        self._old_home = os.environ.get("AETHEL_HOME")
+        self._old_optin = os.environ.get("AETHEL_PLAYER_LETTERS")
+        os.environ["AETHEL_HOME"] = self.home
+        self.mod = load_web_tool()
+        from aethel_pkg import config
+
+        self.config = config
+        config.ensure_dirs()
+
+    def tearDown(self):
+        for key, old in (("AETHEL_HOME", self._old_home),
+                         ("AETHEL_PLAYER_LETTERS", self._old_optin)):
+            if old is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_offline_food_configured_by_make_server(self):
+        import aethel_pkg.forage as forage
+        import aethel_pkg.organism as organism
+
+        patched = ("forage", "forage_news", "forage_ocw_university",
+                   "http_get_json", "gutenberg_text",
+                   "wikisource_chapter")
+        saved = {m: {n: getattr(m, n) for n in patched
+                     if hasattr(m, n)}
+                 for m in (forage, organism)}
+        try:
+            server = self.mod.make_server("127.0.0.1", 0)
+            server.server_close()
+            # the same deterministic offline meal the CLI's
+            # --offline path serves, from BOTH patched modules,
+            # with no network call made
+            for fn in (forage.forage, forage.forage_news,
+                       organism.forage, organism.forage_news):
+                self.assertEqual(fn()["title"], "The little town")
+        finally:
+            for module, attrs in saved.items():
+                for name, fn in attrs.items():
+                    setattr(module, name, fn)
+
+    # -- truthful status, from planted stored outcomes -----------
+
+    def _plant(self, identity, request_id, receipt=None,
+               reply=False):
+        from aethel_pkg.player_letters import sender_scope
+
+        scope = sender_scope(identity)
+        with open(self.config.player_allowlist_path(), "a") as f:
+            f.write(identity + "\n")
+        stem = request_id[: -len(".json")]
+        if receipt is not None:
+            vdir = os.path.join(
+                self.config.player_private_dir(), scope, "visits")
+            os.makedirs(vdir, exist_ok=True)
+            with open(os.path.join(vdir, stem + ".visit.json"),
+                      "w") as f:
+                json.dump(receipt, f)
+        if reply:
+            rdir = os.path.join(
+                self.config.player_private_dir(), scope, "replies")
+            os.makedirs(rdir, exist_ok=True)
+            with open(os.path.join(rdir, stem + ".reply.txt"),
+                      "w") as f:
+                f.write("Aethel — reply\n\nDear player,\n")
+
+    def _status(self, identity, request_id):
+        handler = self.mod.Handler.__new__(self.mod.Handler)
+        return handler._send_status_message(identity, request_id)
+
+    def test_status_arrived_only_when_receipt_says_so(self):
+        identity = "player-statusarrived"
+        rid = "req_" + "1" * 32 + ".json"
+        self._plant(identity, rid, receipt={
+            "request_id": rid, "destination": "hackernews",
+            "place": "the Tavern", "status": "visited",
+            "arrived": True}, reply=True)
+        msg = self._status(identity, rid)
+        self.assertIn("arrived at the Tavern", msg)
+        self.assertIn("her arrival in town and her reply are "
+                      "below", msg)
+
+    def test_status_deferred_names_no_arrival(self):
+        identity = "player-statusdeferred"
+        rid = "req_" + "2" * 32 + ".json"
+        self._plant(identity, rid, receipt={
+            "request_id": rid, "destination": "hackernews",
+            "place": "the Tavern", "status": "deferred",
+            "arrived": False}, reply=True)
+        msg = self._status(identity, rid)
+        self.assertIn("was deferred", msg)
+        self.assertIn("Her reply is below", msg)
+        self.assertNotIn("arrived at", msg)
+        self.assertNotIn("her arrival in town", msg)
+
+    def test_status_reply_only_claims_no_visit(self):
+        identity = "player-statusreply"
+        rid = "req_" + "3" * 32 + ".json"
+        self._plant(identity, rid, reply=True)
+        msg = self._status(identity, rid)
+        self.assertIn("No visit was asked for", msg)
+        self.assertNotIn("her arrival in town", msg)
+        self.assertNotIn("arrived at", msg)
+
+    def test_status_queued_when_nothing_stored(self):
+        identity = "player-statusqueued"
+        rid = "req_" + "4" * 32 + ".json"
+        self._plant(identity, rid)
+        msg = self._status(identity, rid)
+        self.assertIn("queued", msg)
+        self.assertNotIn("reply is below", msg)
+        self.assertNotIn("arrived", msg)
 
 
 class TestIsolationGate(unittest.TestCase):

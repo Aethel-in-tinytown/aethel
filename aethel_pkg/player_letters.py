@@ -794,6 +794,38 @@ def submit_letter(sender, text, when=None, send_key=None, topic=None):
 # Her side of the exchange.
 # ---------------------------------------------------------------------
 
+# One short, distinct in-world answer per approved topic (Avery
+# ACCEPT WITH CHANGES, jericho-ops #40, comment 7861837819). The
+# web layer's allowlisted topics are the keys; a fixed line is
+# enough, but an acknowledgment ("You wrote to me about a song")
+# is not an answer. compose_reply appends the topic's line to the
+# sealed reply, and the tests assert the line is inside the reply
+# body itself. A validated topic outside this map still gets the
+# acknowledgment line, unchanged.
+TOPIC_ANSWERS = {
+    "the garden": (
+        "The garden is mostly asleep under its mulch just now, "
+        "but the rosemary is still green, and I check the beds "
+        "each morning for the first brave shoot."
+    ),
+    "a song": (
+        "There is a song the tavern band plays on quiet nights, "
+        "all chorus and no hurry, and I have been humming its "
+        "middle part while I work."
+    ),
+    "the weather": (
+        "The weather here has been turning its coat lately: frost "
+        "on the postbox at dawn, then sun warm enough by noon to "
+        "open the cottage door."
+    ),
+    "a story": (
+        "There is a story Julius tells about the first winter the "
+        "bookshop stood empty, and I will not spoil its ending, "
+        "but the lamp in the window matters."
+    ),
+}
+
+
 _VISIT_LINES = {
     "hackernews": "John was polishing glasses, and the room made space for me the way it does.",
     "classic": "Julius nodded over the counter, and the shelves smelled of paper and dust, as they should.",
@@ -843,7 +875,10 @@ def compose_reply(sender, text, place_label=None, dest=None,
     sentence); with the validated topic present the reply answers
     on that topic, verbatim, and the topic line still appears when
     the letter also asked for a visit (after the visit line).
-    Without a topic the legacy behaviour is unchanged.
+    Without a topic the legacy behaviour is unchanged. An approved
+    topic (a TOPIC_ANSWERS key) also earns its one short in-world
+    answer line after the acknowledgment (Avery comment
+    7861837819): an acknowledgment alone is not an answer.
     """
     lines = [f"Dear {sender},", ""]
     lines.append("Your letter came under my door, and I read it twice through.")
@@ -874,6 +909,9 @@ def compose_reply(sender, text, place_label=None, dest=None,
             "turning it over since your letter came, the way you "
             "turn a stone in your pocket."
         )
+        answer = TOPIC_ANSWERS.get(validated_topic)
+        if answer:
+            lines.append(answer)
     elif place_label:
         pass
     elif topics:

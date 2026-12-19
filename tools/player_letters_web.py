@@ -46,6 +46,7 @@ import hashlib
 import html
 import json
 import os
+import re
 import secrets
 import sys
 import threading
@@ -82,6 +83,81 @@ TOPIC_SENTENCES = {
 TOPICS = tuple(TOPIC_SENTENCES)
 
 COOKIE_NAME = "aethel_playtest_session"
+
+# ---------------------------------------------------------------------
+# Visual replay (Avery comment 7861837819). The production town
+# view (web/src/ui/Town.tsx / TownScene, a Phaser frontend) cannot
+# be fed from this isolated, standard-library-only path without
+# building and deploying that frontend, so the replay lives here:
+# a short animated replay that PLACES the existing Aethel sprite
+# at the recorded positions. The sprite is the one the town view
+# itself renders: web/src/game/pixel.ts drawCharacter() with the
+# CHARACTERS.Aethel definition from web/src/sim/townLayout.ts
+# (skin #f3cfa8, long hair #6b4226, top #ec93ad / #c96f8b, bottom
+# #5b4636), reproduced below as the same front-facing frame. No
+# new art: no new asset file, no invented character; this code
+# only positions that sprite, per the standing rule. Place
+# positions mirror townLayout's PLACES x coordinates (tiles, of
+# MAP_W_TILES = 40), as a percentage across the track.
+# ---------------------------------------------------------------------
+
+TOWN_PLACE_X = {
+    "library": 4.5 / 40 * 100,
+    "wikipedia": 4.5 / 40 * 100,  # townLayout alias: wikipedia -> library
+    "schoolhouse": 4.5 / 40 * 100,
+    "hackernews": 15 / 40 * 100,
+    "university": 17.5 / 40 * 100,
+    "classic": 22 / 40 * 100,
+    "postbox": 25 / 40 * 100,
+    "home": 32 / 40 * 100,
+    "newsroom": 32.5 / 40 * 100,
+    "cottage": 38 / 40 * 100,
+    "hotel": 38 / 40 * 100,
+    "restaurant": 38 / 40 * 100,
+    "mirror": 35 / 40 * 100,
+}
+
+# Her sprite, front-facing frame, in the palette above. Rects only
+# restate pixel.ts's own frame (legs, belted pink top with its
+# three dark stripes, arms, long side hair); nothing here designs
+# a new character.
+AETHEL_SPRITE_SVG = (
+    '<svg width="30" height="48" viewBox="0 0 20 32" '
+    'role="img" aria-label="Aethel">'
+    '<rect x="7" y="27" width="2" height="4" fill="#5b4636"/>'
+    '<rect x="11" y="27" width="2" height="4" fill="#5b4636"/>'
+    '<rect x="6" y="31" width="3" height="1" fill="#3a2a20"/>'
+    '<rect x="11" y="31" width="3" height="1" fill="#3a2a20"/>'
+    '<rect x="5" y="13" width="10" height="9" fill="#ec93ad"/>'
+    '<rect x="5" y="21" width="10" height="1" fill="#c96f8b"/>'
+    '<rect x="7" y="16" width="1" height="4" fill="#c96f8b"/>'
+    '<rect x="9" y="16" width="1" height="4" fill="#c96f8b"/>'
+    '<rect x="11" y="16" width="1" height="4" fill="#c96f8b"/>'
+    '<rect x="3" y="14" width="2" height="7" fill="#c96f8b"/>'
+    '<rect x="15" y="14" width="2" height="7" fill="#c96f8b"/>'
+    '<rect x="3" y="21" width="2" height="1" fill="#f3cfa8"/>'
+    '<rect x="15" y="21" width="2" height="1" fill="#f3cfa8"/>'
+    '<rect x="6" y="5" width="8" height="8" fill="#f3cfa8"/>'
+    '<rect x="5" y="4" width="10" height="3" fill="#6b4226"/>'
+    '<rect x="4" y="7" width="2" height="11" fill="#6b4226"/>'
+    '<rect x="14" y="7" width="2" height="11" fill="#6b4226"/>'
+    '<rect x="8" y="9" width="1" height="1" fill="#2a1a12"/>'
+    '<rect x="11" y="9" width="1" height="1" fill="#2a1a12"/>'
+    '<rect x="9" y="11" width="2" height="1" fill="#d98a7a"/>'
+    "</svg>"
+)
+
+REPLAY_CSS = """
+.replay-track{position:relative;height:86px;border:1px solid #8a7a63;
+border-bottom:3px solid #8a7a63;margin:6px 0 2px;overflow:hidden}
+.replay-stop{position:absolute;bottom:2px;transform:translateX(-50%);
+font-size:11px;text-align:center;white-space:nowrap}
+.replay-stop i{display:block;width:7px;height:7px;border-radius:50%;
+background:#8a7a63;margin:0 auto 2px}
+.replay-sprite{position:absolute;bottom:16px;transform:translateX(-50%);
+text-align:center;line-height:1}
+.replay-name{display:block;font-size:11px}
+"""
 
 
 def compose_letter_text(place, topic, note):
@@ -145,9 +221,11 @@ def identity_for_token(token):
 # under the isolated home, scoped by the owning session identity
 # (the module's sender_scope hash, so the directory names nobody)
 # and keyed by request_id, so a page reload shows the same replay
-# and a second session never sees it. No new art, nothing drawn:
-# the replay is text built only from recorded ticks/locations and
-# the receipt.
+# and a second session never sees it. The replay is a text log
+# built only from recorded ticks/locations and the receipt, plus
+# (Avery comment 7861837819) a visual replay that places her
+# existing sprite at those same recorded positions; see
+# TOWN_PLACE_X / AETHEL_SPRITE_SVG below. No new art.
 # ---------------------------------------------------------------------
 
 def _replay_dir(identity):
@@ -256,6 +334,15 @@ def make_server(host, port):
     repo_root = str(Path(__file__).resolve().parent.parent)
     if repo_root not in sys.path:
         sys.path.insert(0, repo_root)
+    # Deterministic offline food for this isolated path (Avery
+    # comment 7861837819): the same configure_offline() the CLI's
+    # --offline flag applies (aethel_pkg.main), so the tick drive
+    # below never waits on unrelated network foraging. Avery's
+    # 63/63 run had to configure this for the web subprocesses
+    # externally; the web path now does it itself, in-process only.
+    from aethel_web.worker import configure_offline
+
+    configure_offline()
     from aethel_pkg import config
 
     config.ensure_dirs()
@@ -358,6 +445,7 @@ class Handler(BaseHTTPRequestHandler):
             reply_block = f"<ul>{reply_html}</ul>"
         else:
             reply_block = "<p>No replies yet.</p>"
+        replay_css_parts = []
         if receipts:
             replays = _load_replays(session.identity)
             arrival_items = []
@@ -387,10 +475,14 @@ class Handler(BaseHTTPRequestHandler):
                         f"<li>She has not arrived at {place}: "
                         "not arrived.</li>"
                     )
+                visual, visual_css = self._visual_replay(replay, r)
+                if visual_css:
+                    replay_css_parts.append(visual_css)
                 arrival_items.append(
                     '<div class="arrival">'
                     f"<p><strong>{place}</strong> ({status}, "
                     f"{arrived_line})</p>"
+                    f"{visual}"
                     f"<ol>{steps}</ol>"
                     f"<p>{receipt_message}</p>"
                     f"<small>request {request_id}</small>"
@@ -405,7 +497,8 @@ class Handler(BaseHTTPRequestHandler):
         )
         return f"""<!DOCTYPE html>
 <html><head><meta charset="utf-8">
-<title>Aethel player letters (playtest)</title></head>
+<title>Aethel player letters (playtest)</title>
+<style>{REPLAY_CSS}{"".join(replay_css_parts)}</style></head>
 <body>
 <h1>Aethel player letters (playtest)</h1>
 <p>Playtest entry point only, not production authentication.
@@ -433,6 +526,99 @@ value="{html.escape(session.send_key)}">
 <h2>Her replies to you</h2>
 {reply_block}
 </body></html>"""
+
+    @staticmethod
+    def _visual_replay(replay, receipt):
+        """The visual replay for one receipt: (html, css).
+
+        Aethel's existing sprite (AETHEL_SPRITE_SVG) is placed on
+        a town track at the request's recorded before position
+        and, for an arrived receipt, animated along the recorded
+        end-of-tick locations to the receipt's destination, so
+        the player SEES her at the requested spot. A deferred
+        receipt gets NO animation: the sprite stays at the
+        recorded start and the note says the visit was deferred.
+        Positions come only from the persisted replay and the
+        receipt; a receipt with no recorded replay shows the
+        sprite standing at the destination (arrived) or no sprite
+        at all (deferred, her position unrecorded).
+        """
+        esc = html.escape
+        dest = str(receipt.get("destination") or "")
+        place = esc(str(receipt.get("place")))
+        arrived = bool(receipt.get("arrived"))
+        path = []  # [(location, label)] in recorded order
+        if replay:
+            start = replay.get("start") or {}
+            if start.get("location"):
+                path.append((str(start["location"]),
+                             str(start.get("label") or "")))
+            for step in replay.get("steps") or []:
+                loc = str(step.get("location") or "")
+                if loc and (not path or path[-1][0] != loc):
+                    path.append((loc, str(step.get("label") or "")))
+        if arrived and dest and (not path or path[-1][0] != dest):
+            path.append((dest, str(receipt.get("place") or "")))
+        if not path and arrived and dest:
+            path.append((dest, str(receipt.get("place") or "")))
+        if not path:
+            return (
+                '<p class="replay-note">No visual replay recorded '
+                f"for this request; the visit to {place} was "
+                "deferred and she has not arrived.</p>", "")
+
+        def x_of(loc):
+            return TOWN_PLACE_X.get(loc, 50.0)
+
+        stops_html = ""
+        seen = set()
+        for loc, label in path:
+            if loc in seen:
+                continue
+            seen.add(loc)
+            name = esc(label or loc)
+            stops_html += (
+                f'<span class="replay-stop" '
+                f'style="left:{x_of(loc):.2f}%"><i></i>{name}</span>'
+            )
+        anim_name = "replay-" + re.sub(
+            r"[^A-Za-z0-9]", "",
+            str(receipt.get("request_id") or "x"))[:16]
+        css = ""
+        if arrived and len(path) > 1:
+            frames = []
+            last = len(path) - 1
+            for i, (loc, _label) in enumerate(path):
+                pct = i / last * 100 if last else 100
+                frames.append(
+                    f"{pct:.1f}%{{left:{x_of(loc):.2f}%}}")
+            css = (f"@keyframes {anim_name}"
+                   "{" + "".join(frames) + "}")
+            sprite_style = (
+                f"left:{x_of(path[0][0]):.2f}%;"
+                f"animation:{anim_name} 6s ease-in-out 1 forwards")
+            note = (
+                f"Aethel at {place}: the replay above follows her "
+                "recorded trip and ends with her at the requested "
+                "spot.")
+        elif arrived:
+            sprite_style = f"left:{x_of(path[-1][0]):.2f}%"
+            note = f"Aethel at {place}: she is at the requested spot."
+        else:
+            sprite_style = f"left:{x_of(path[0][0]):.2f}%"
+            note = (
+                f"Visit to {place} deferred: Aethel stays where "
+                "she was, and no arrival is shown.")
+        visual = (
+            '<div class="replay-track">'
+            f"{stops_html}"
+            f'<span class="replay-sprite" style="{sprite_style}">'
+            f"{AETHEL_SPRITE_SVG}"
+            '<span class="replay-name">Aethel</span></span>'
+            "</div>"
+            f'<p class="replay-note">{esc(note)}</p>'
+        )
+        return visual, css
 
     @staticmethod
     def _replay_steps(replay, receipt):
@@ -576,15 +762,62 @@ value="{html.escape(session.send_key)}">
                     identity=session.identity,
                     request_id=result["request_id"],
                 )
-                message = (
-                    "Delivered and read. She has read your letter; "
-                    "her arrival in town and her reply are below. "
-                    f"(Request {result['request_id']}.)"
-                )
+                message = self._send_status_message(
+                    session.identity, result["request_id"])
         else:
             message = result["message"]
         self._send_html(session, self._home_page(session, message),
                         fresh_cookie=fresh)
+
+    def _send_status_message(self, identity, request_id):
+        """Status for one send, from its ACTUAL stored outcome.
+
+        Avery comment 7861837819: the old message claimed "her
+        arrival in town and her reply are below" for every send,
+        including a topic-only letter with no visit receipt at
+        all. The status now names only what the private store
+        holds for THIS request: arrived (a receipt with arrived
+        true), deferred (a receipt with arrived false), read /
+        replied (a sealed reply, no visit asked), or still queued
+        (neither exists yet, whatever the tick loop returned).
+        """
+        receipt = self._receipt_for(identity, request_id)
+        has_reply = False
+        from aethel_pkg.player_letters import (
+            DeliveryAccessDenied,
+            list_private_replies,
+        )
+
+        try:
+            replies = list_private_replies(identity)
+        except DeliveryAccessDenied:
+            replies = []
+        has_reply = any(
+            r.get("request_id") == request_id for r in replies)
+        if receipt is not None and receipt.get("arrived"):
+            status = (
+                f"She has read your letter and arrived at "
+                f"{receipt.get('place')}: her arrival in town and "
+                "her reply are below."
+            )
+        elif receipt is not None:
+            status = (
+                f"She has read your letter, but her visit to "
+                f"{receipt.get('place')} was deferred: she has not "
+                "gone, and no visit is queued. Her reply is below."
+            )
+        elif has_reply:
+            status = (
+                "She has read your letter and replied: her reply "
+                "is below. No visit was asked for, so there is no "
+                "arrival to show."
+            )
+        else:
+            status = (
+                "Your letter is queued for her next reading. No "
+                "reply or visit has happened yet."
+            )
+        return f"{status} (Request {request_id}.)"
 
     def _request_processed(self, identity, request_id):
         """True when this request's receipt and/or reply exists.
